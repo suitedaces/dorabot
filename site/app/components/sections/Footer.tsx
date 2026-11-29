@@ -14,6 +14,12 @@ export function Footer() {
             Docs
           </a>
           <a
+            href="/facts"
+            className="hover:text-text transition-colors"
+          >
+            Facts
+          </a>
+          <a
             href="https://github.com/suitedaces/dorabot"
             className="hover:text-text transition-colors"
           >
