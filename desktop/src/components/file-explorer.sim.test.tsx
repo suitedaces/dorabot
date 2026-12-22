@@ -74,7 +74,7 @@ function dt(data: Record<string, string> = {}, files: any[] = []) {
 
 const MIME = 'application/x-dorabot-paths';
 
-// jsdom has no DragEvent, and fireEvent falls back to a plain Event which drops
+// the test dom has no DragEvent, and fireEvent falls back to a plain Event which drops
 // modifier keys. Build a MouseEvent (which carries altKey) and attach the
 // dataTransfer so option-drag exercises the real code path.
 function fireDrag(el: Element, type: string, transfer: any, altKey = false) {
