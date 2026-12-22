@@ -1961,6 +1961,7 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
           chatId: runSessionChatId,
           chatType: 'dm',
           senderName: item.summary,
+          model: item.model,
         });
         sessionRegistry.incrementMessages(session.key);
         broadcastSessionUpdate(session.key);
