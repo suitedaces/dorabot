@@ -36,8 +36,8 @@ export async function downloadTelegramFile(
 
   // download bytes
   const url = `https://api.telegram.org/file/bot${api.token}/${filePath}`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Failed to download file: ${res.status} ${res.statusText}`);
+  const res = await fetch(url, { signal: AbortSignal.timeout(120_000) });
+  if (!res.ok) throw new Error(`download failed: ${res.status} ${res.statusText}`);
   const buffer = Buffer.from(await res.arrayBuffer());
   writeFileSync(localPath, buffer);
 

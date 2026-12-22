@@ -39,6 +39,8 @@ export type RunHandle = {
   setModel?(model: string): Promise<void>;
   /** Turn fast mode on/off mid-run, applies from the next turn (Claude SDK only) */
   setFastMode?(on: boolean): Promise<void>;
+  /** Change effort mid-run (Claude SDK only) */
+  setEffort?(level: string): Promise<void>;
   /** Change permission mode mid-run (Claude SDK only) */
   setPermissionMode?(mode: string): Promise<void>;
   /** Stop a running subagent task (Claude SDK only) */

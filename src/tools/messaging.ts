@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 
 export type ChannelHandler = {
-  send(target: string, message: string, opts?: { media?: string; replyTo?: string }): Promise<{ id: string; chatId: string }>;
+  send(target: string, message: string, opts?: { media?: string; replyTo?: string; threadId?: number }): Promise<{ id: string; chatId: string }>;
   edit(messageId: string, message: string, chatId?: string): Promise<void>;
   delete(messageId: string, chatId?: string): Promise<void>;
   typing?(chatId: string): Promise<void>;
@@ -39,16 +39,17 @@ function getHandler(channel: string): ChannelHandler {
 
 export const messageTool = tool(
   'message',
-  'Send, edit, or delete messages on messaging channels (WhatsApp, Telegram, Discord, Slack, etc.)',
+  'Send, edit, or delete Telegram messages',
   {
     action: z.enum(['send', 'edit', 'delete']),
-    channel: z.string().describe('Channel name: whatsapp, telegram, discord, slack, signal, console'),
+    channel: z.string().describe('Channel name: telegram'),
     target: z.string().optional().describe('Recipient ID, chat ID, or channel ID'),
     message: z.string().optional().describe('Message content (for send/edit). Write plain text or markdown. Formatting is converted automatically per channel.'),
     messageId: z.string().optional().describe('Message ID to edit or delete'),
     chatId: z.string().optional().describe('Chat ID (required for edit/delete on some channels)'),
     media: z.string().optional().describe('Path to media file to attach'),
     replyTo: z.string().optional().describe('Message ID to reply to'),
+    threadId: z.number().optional().describe('Telegram topic id; set automatically for your own session'),
   },
   async (args) => {
     const handler = getHandler(args.channel);
@@ -66,6 +67,7 @@ export const messageTool = tool(
           const result = await handler.send(target, args.message, {
             media: args.media,
             replyTo: args.replyTo,
+            threadId: args.threadId,
           });
           return {
             content: [{ type: 'text', text: `Message sent. ID: ${result.id}` }],

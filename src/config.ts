@@ -71,17 +71,6 @@ export type CalendarConfig = {
   tickIntervalMs?: number;
 };
 
-export type WhatsAppChannelConfig = {
-  enabled?: boolean;
-  authDir?: string;
-  accountId?: string;
-  dmPolicy?: 'open' | 'allowlist';
-  groupPolicy?: 'open' | 'allowlist' | 'disabled';
-  allowFrom?: string[];
-  tools?: ToolPolicyConfig;
-  allowedPaths?: string[];
-  deniedPaths?: string[];
-};
 
 export type TelegramChannelConfig = {
   enabled?: boolean;
@@ -94,10 +83,13 @@ export type TelegramChannelConfig = {
   tools?: ToolPolicyConfig;
   allowedPaths?: string[];
   deniedPaths?: string[];
+  /** one topic per session in the private chat (default on) */
+  topics?: boolean;
+  /** at a model limit, continue on a lighter model of the same plan (default on) */
+  autoSwitchOnLimit?: boolean;
 };
 
 export type ChannelsConfig = {
-  whatsapp?: WhatsAppChannelConfig;
   telegram?: TelegramChannelConfig;
 };
 
@@ -347,6 +339,7 @@ export const ALWAYS_DENIED = [
   '~/.ssh',
   '~/.gnupg',
   '~/.aws',
+  // whatsapp was removed; older installs still hold its session keys here
   toHomeAlias(WHATSAPP_AUTH_DIR),
   toHomeAlias(GATEWAY_TOKEN_PATH),
   toHomeAlias(GATEWAY_SOCKET_PATH),

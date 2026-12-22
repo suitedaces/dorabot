@@ -1,241 +1,119 @@
-import { extname } from 'node:path';
 import { lookup } from 'mime-types';
 import type { Api } from 'grammy';
-import { InputFile } from 'grammy';
-import { markdownToTelegram } from '../../lib/markdown.js';
+import { InputFile, InlineKeyboard } from 'grammy';
+import type { InlineKeyboardMarkup, ReplyKeyboardMarkup } from 'grammy/types';
+import { markdownToEntities, splitFormatted, TG_CAPTION_LIMIT, TG_TEXT_LIMIT, type Formatted } from './format.js';
 
-const MSG_LIMIT = 4000; // safe margin below telegram's 4096
+export type SendOpts = {
+  threadId?: number;
+  replyTo?: number;
+  silent?: boolean;
+  keyboard?: InlineKeyboard | InlineKeyboardMarkup | ReplyKeyboardMarkup;
+  preview?: boolean;
+};
 
 export function normalizeTelegramChatId(target: string): number | string {
   const trimmed = target.trim();
-  // numeric chat id
   const num = Number(trimmed);
   if (!isNaN(num) && String(num) === trimmed) return num;
-  // @username or channel id
   return trimmed.startsWith('@') ? trimmed : `@${trimmed}`;
 }
 
-// check if a split point is inside an unclosed HTML tag
-function isInsideTag(text: string, pos: number): boolean {
-  const before = text.slice(0, pos);
-  const lastOpen = before.lastIndexOf('<');
-  if (lastOpen < 0) return false;
-  const lastClose = before.lastIndexOf('>', lastOpen);
-  return lastClose < lastOpen; // < found after last >, means we're inside a tag
-}
+const thread = (threadId?: number) => (threadId && threadId !== 1 ? { message_thread_id: threadId } : {});
 
-// find unclosed block tags (pre, blockquote, code) at a split point
-function getUnclosedTags(text: string): string[] {
-  const stack: string[] = [];
-  const re = /<(\/?)(\w+)(?:\s[^>]*)?>/g;
-  let m;
-  while ((m = re.exec(text))) {
-    const [, closing, tag] = m;
-    const t = tag.toLowerCase();
-    if (t === 'pre' || t === 'blockquote' || t === 'code') {
-      if (closing) {
-        const idx = stack.lastIndexOf(t);
-        if (idx >= 0) stack.splice(idx, 1);
-      } else {
-        stack.push(t);
-      }
-    }
-  }
-  return stack;
-}
-
-// split long text into chunks that respect paragraph/line/sentence boundaries
-// avoids splitting inside <pre>, <code>, or <blockquote> tags
-export function splitTelegramMessage(text: string, limit = MSG_LIMIT): string[] {
-  if (text.length <= limit) return [text];
-
-  const chunks: string[] = [];
-  let remaining = text;
-
-  while (remaining.length > limit) {
-    let splitAt = -1;
-
-    // try paragraph break
-    const paraIdx = remaining.lastIndexOf('\n\n', limit);
-    if (paraIdx > limit * 0.3 && !isInsideTag(remaining, paraIdx)) {
-      const unclosed = getUnclosedTags(remaining.slice(0, paraIdx));
-      if (unclosed.length === 0) splitAt = paraIdx;
-    }
-
-    // try line break
-    if (splitAt < 0) {
-      const lineIdx = remaining.lastIndexOf('\n', limit);
-      if (lineIdx > limit * 0.3 && !isInsideTag(remaining, lineIdx)) {
-        const unclosed = getUnclosedTags(remaining.slice(0, lineIdx));
-        if (unclosed.length === 0) splitAt = lineIdx;
-      }
-    }
-
-    // try sentence break
-    if (splitAt < 0) {
-      const sentIdx = remaining.lastIndexOf('. ', limit);
-      if (sentIdx > limit * 0.3 && !isInsideTag(remaining, sentIdx)) {
-        const unclosed = getUnclosedTags(remaining.slice(0, sentIdx));
-        if (unclosed.length === 0) splitAt = sentIdx + 1;
-      }
-    }
-
-    // fallback: close unclosed tags at limit, reopen in next chunk
-    if (splitAt < 0) {
-      splitAt = limit;
-      const unclosed = getUnclosedTags(remaining.slice(0, splitAt));
-      if (unclosed.length > 0) {
-        const closeTags = unclosed.reverse().map(t => `</${t}>`).join('');
-        const openTags = unclosed.reverse().map(t => `<${t}>`).join('');
-        chunks.push(remaining.slice(0, splitAt).trimEnd() + closeTags);
-        remaining = openTags + remaining.slice(splitAt).trimStart();
-        continue;
-      }
-    }
-
-    chunks.push(remaining.slice(0, splitAt).trimEnd());
-    remaining = remaining.slice(splitAt).trimStart();
-  }
-
-  if (remaining.length > 0) {
-    chunks.push(remaining);
-  }
-
-  return chunks;
-}
-
-async function sendMedia(
-  api: Api,
-  chatId: number | string,
-  mediaPath: string,
-  caption?: string,
-  replyTo?: number
-): Promise<{ id: string; chatId: string }> {
-  const mime = lookup(mediaPath) || 'application/octet-stream';
-  const file = new InputFile(mediaPath);
-  const replyParams = replyTo ? { message_id: replyTo } : undefined;
-  const opts: any = {
-    caption: caption ? markdownToTelegram(caption) : undefined,
-    parse_mode: 'HTML' as const,
-    reply_parameters: replyParams,
-  };
-
-  let result;
-
-  if (mime.startsWith('image/') && !mime.includes('svg')) {
-    result = await api.sendPhoto(chatId, file, opts);
-  } else if (mime.startsWith('video/')) {
-    result = await api.sendVideo(chatId, file, opts);
-  } else if (mime.startsWith('audio/')) {
-    result = await api.sendAudio(chatId, file, opts);
-  } else {
-    result = await api.sendDocument(chatId, file, opts);
-  }
-
+function baseOpts(o: SendOpts) {
   return {
-    id: String(result.message_id),
-    chatId: String(result.chat.id),
+    ...thread(o.threadId),
+    ...(o.replyTo ? { reply_parameters: { message_id: o.replyTo, allow_sending_without_reply: true } } : {}),
+    ...(o.silent ? { disable_notification: true } : {}),
+    link_preview_options: { is_disabled: !o.preview },
   };
 }
 
-export async function sendTelegramMessage(
-  api: Api,
-  target: string,
-  text: string,
-  opts?: { replyTo?: number; media?: string }
-): Promise<{ id: string; chatId: string }> {
-  const chatId = normalizeTelegramChatId(target);
-
-  if (opts?.media) {
-    return sendMedia(api, chatId, opts.media, text || undefined, opts.replyTo);
-  }
-
-  const html = markdownToTelegram(text);
-  const chunks = splitTelegramMessage(html);
-
-  // send first chunk (with reply-to if any), fall back to plain text on HTML parse error
-  let result;
-  try {
-    result = await api.sendMessage(chatId, chunks[0], {
-      parse_mode: 'HTML',
-      reply_parameters: opts?.replyTo ? { message_id: opts.replyTo } : undefined,
-    });
-  } catch (err: any) {
-    if (err?.description?.includes("can't parse")) {
-      console.warn('[telegram] HTML parse failed, falling back to plain text');
-      const plainChunks = splitTelegramMessage(text);
-      result = await api.sendMessage(chatId, plainChunks[0], {
-        reply_parameters: opts?.replyTo ? { message_id: opts.replyTo } : undefined,
-      });
-      for (let i = 1; i < plainChunks.length; i++) {
-        await api.sendMessage(chatId, plainChunks[i]);
-      }
-      return { id: String(result.message_id), chatId: String(result.chat.id) };
-    }
-    throw err;
-  }
-
-  // send remaining chunks sequentially
-  for (let i = 1; i < chunks.length; i++) {
+// sends formatted text, split into as many messages as needed; buttons go on the last one.
+// returns every message id, in order
+export async function sendFormatted(api: Api, chatId: number | string, f: Formatted, o: SendOpts = {}): Promise<number[]> {
+  const parts = splitFormatted(f.text ? f : { text: ' ', entities: [] }, TG_TEXT_LIMIT);
+  const ids: number[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const last = i === parts.length - 1;
+    const p = parts[i];
+    const opts: any = { ...baseOpts({ ...o, replyTo: i === 0 ? o.replyTo : undefined }), ...(last && o.keyboard ? { reply_markup: o.keyboard } : {}) };
     try {
-      await api.sendMessage(chatId, chunks[i], { parse_mode: 'HTML' });
+      const m = await api.sendMessage(chatId, p.text, { ...opts, entities: p.entities });
+      ids.push(m.message_id);
     } catch (err: any) {
-      if (err?.description?.includes("can't parse")) {
-        console.warn(`[telegram] HTML parse failed on chunk ${i}, sending plain`);
-        await api.sendMessage(chatId, chunks[i].replace(/<[^>]+>/g, ''));
+      // a bad entity must never cost the reply: resend the same part as plain text
+      if (err?.error_code === 400 && /entit|parse/i.test(err?.description || '')) {
+        const m = await api.sendMessage(chatId, p.text, opts);
+        ids.push(m.message_id);
+      } else if (err?.error_code === 400 && /thread not found|TOPIC_/i.test(err?.description || '') && o.threadId) {
+        // the topic is gone: deliver in the main chat rather than not at all
+        const m = await api.sendMessage(chatId, p.text, { ...opts, message_thread_id: undefined, entities: p.entities });
+        ids.push(m.message_id);
       } else {
         throw err;
       }
     }
   }
-
-  return {
-    id: String(result.message_id),
-    chatId: String(result.chat.id),
-  };
+  return ids;
 }
 
-export async function editTelegramMessage(
-  api: Api,
-  chatId: string,
-  messageId: string,
-  newText: string
-): Promise<void> {
-  const cid = normalizeTelegramChatId(chatId);
-  const html = markdownToTelegram(newText);
-  const chunks = splitTelegramMessage(html);
+export async function sendMarkdown(api: Api, chatId: number | string, md: string, o: SendOpts = {}): Promise<number[]> {
+  return sendFormatted(api, chatId, markdownToEntities(md), o);
+}
 
-  // edit the original message with the first chunk
+// edits in place; text that no longer fits is cut at the limit (status messages only)
+export async function editFormatted(api: Api, chatId: number | string, messageId: number, f: Formatted, keyboard?: InlineKeyboard | InlineKeyboardMarkup): Promise<void> {
+  const p = splitFormatted(f, TG_TEXT_LIMIT)[0] || { text: ' ', entities: [] };
   try {
-    await api.editMessageText(cid, Number(messageId), chunks[0], { parse_mode: 'HTML' });
+    await api.editMessageText(chatId, messageId, p.text, { entities: p.entities, reply_markup: keyboard as InlineKeyboardMarkup | undefined, link_preview_options: { is_disabled: true } });
   } catch (err: any) {
-    if (err?.description?.includes("can't parse")) {
-      console.warn('[telegram] HTML parse failed on edit, falling back to plain text');
-      await api.editMessageText(cid, Number(messageId), newText.slice(0, MSG_LIMIT));
+    if (/message is not modified/i.test(err?.description || '')) return;
+    if (err?.error_code === 400 && /entit|parse/i.test(err?.description || '')) {
+      await api.editMessageText(chatId, messageId, p.text, { reply_markup: keyboard as InlineKeyboardMarkup | undefined });
       return;
     }
     throw err;
   }
-
-  // overflow chunks sent as new messages
-  for (let i = 1; i < chunks.length; i++) {
-    try {
-      await api.sendMessage(cid, chunks[i], { parse_mode: 'HTML' });
-    } catch (err: any) {
-      if (err?.description?.includes("can't parse")) {
-        await api.sendMessage(cid, chunks[i].replace(/<[^>]+>/g, ''));
-      } else {
-        throw err;
-      }
-    }
-  }
 }
 
-export async function deleteTelegramMessage(
-  api: Api,
-  chatId: string,
-  messageId: string
-): Promise<void> {
-  const cid = normalizeTelegramChatId(chatId);
-  await api.deleteMessage(cid, Number(messageId));
+export async function sendFile(api: Api, chatId: number | string, path: string, caption?: Formatted, o: SendOpts = {}): Promise<number> {
+  const mime = lookup(path) || 'application/octet-stream';
+  const file = new InputFile(path);
+  // a long caption goes in its own message after the file
+  const fits = !caption || caption.text.length <= TG_CAPTION_LIMIT;
+  const opts: any = { ...baseOpts(o), ...(fits && caption ? { caption: caption.text, caption_entities: caption.entities } : {}), ...(o.keyboard ? { reply_markup: o.keyboard } : {}) };
+  delete opts.link_preview_options;
+  let m;
+  if (mime.startsWith('image/') && !mime.includes('svg') && !mime.includes('gif')) m = await api.sendPhoto(chatId, file, opts);
+  else if (mime === 'image/gif') m = await api.sendAnimation(chatId, file, opts);
+  else if (mime.startsWith('video/')) m = await api.sendVideo(chatId, file, opts);
+  else if (mime.startsWith('audio/')) m = await api.sendAudio(chatId, file, opts);
+  else m = await api.sendDocument(chatId, file, opts);
+  if (!fits && caption) await sendFormatted(api, chatId, caption, { threadId: o.threadId, silent: o.silent });
+  return m.message_id;
+}
+
+export async function react(api: Api, chatId: number | string, messageId: number, emoji: string | null): Promise<void> {
+  await api.setMessageReaction(chatId, messageId, emoji ? [{ type: 'emoji', emoji: emoji as any }] : []).catch(() => {});
+}
+
+// message tool path: markdown text, optional media, plain chat id targets
+export async function sendTelegramMessage(api: Api, target: string, text: string, opts?: { replyTo?: number; media?: string; threadId?: number }): Promise<{ id: string; chatId: string }> {
+  const chatId = normalizeTelegramChatId(target);
+  if (opts?.media) {
+    const id = await sendFile(api, chatId, opts.media, text ? markdownToEntities(text) : undefined, { replyTo: opts.replyTo, threadId: opts.threadId });
+    return { id: String(id), chatId: String(chatId) };
+  }
+  const ids = await sendMarkdown(api, chatId, text, { replyTo: opts?.replyTo, threadId: opts?.threadId });
+  return { id: String(ids[0]), chatId: String(chatId) };
+}
+
+export async function editTelegramMessage(api: Api, chatId: string, messageId: string, newText: string): Promise<void> {
+  await editFormatted(api, normalizeTelegramChatId(chatId), Number(messageId), markdownToEntities(newText));
+}
+
+export async function deleteTelegramMessage(api: Api, chatId: string, messageId: string): Promise<void> {
+  await api.deleteMessage(normalizeTelegramChatId(chatId), Number(messageId));
 }

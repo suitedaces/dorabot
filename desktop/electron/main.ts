@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Tray, Menu, nativeImage, session, ipcMain, shell, protocol, net, Notification as ElectronNotification } from 'electron';
+import { app, BrowserWindow, Tray, Menu, nativeImage, session, ipcMain, shell, protocol, net, powerMonitor, Notification as ElectronNotification } from 'electron';
 import { autoUpdater } from 'electron-updater';
 import { is } from '@electron-toolkit/utils';
 import * as path from 'path';
@@ -407,6 +407,8 @@ app.on('ready', async () => {
   createTray();
 
   // Start gateway (non-blocking - UI will show and connect when ready)
+  powerMonitor.on('suspend', () => gatewayManager?.notifyPower('suspend'));
+  powerMonitor.on('resume', () => gatewayManager?.notifyPower('resume'));
   gatewayManager.start().catch((err) => {
     console.error('[main] Gateway start failed:', err);
     updateTrayTitle('offline');

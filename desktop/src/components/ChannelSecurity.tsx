@@ -17,7 +17,7 @@ const TOOL_NAMES = [
 ];
 
 type Props = {
-  channel: 'whatsapp' | 'telegram';
+  channel: 'telegram';
   gateway: ReturnType<typeof useGateway>;
 };
 

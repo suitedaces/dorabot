@@ -94,7 +94,6 @@ async function main(): Promise<void> {
   config.gateway = { ...(config.gateway || {}), streamV2: true };
   config.channels = {
     ...(config.channels || {}),
-    whatsapp: { ...(config.channels?.whatsapp || {}), enabled: false },
     telegram: { ...(config.channels?.telegram || {}), enabled: false },
   };
   config.calendar = { enabled: false };

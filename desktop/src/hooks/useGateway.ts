@@ -236,7 +236,6 @@ export type NotifiableEvent =
   | { type: 'schedule.started'; summary: string }
   | { type: 'auth.required'; provider: string; reason: string }
   | { type: 'auth.reauth'; provider: string; authUrl: string; loginId?: string }
-  | { type: 'whatsapp.status'; status: string }
   | { type: 'telegram.status'; status: string }
   | { type: 'calendar'; summary: string }
   | { type: 'channel.message'; channel: string; chatId: string; senderId: string; senderName?: string; body: string };
@@ -765,9 +764,6 @@ export function useGateway() {
   // sdk feature capabilities per session (from system/init)
   const [sessionCapabilities, setSessionCapabilities] = useState<Record<string, string[]>>({});
   const [notifications, setNotifications] = useState<ToolNotification[]>([]);
-  const [whatsappQr, setWhatsappQr] = useState<string | null>(null);
-  const [whatsappLoginStatus, setWhatsappLoginStatus] = useState<string>('unknown');
-  const [whatsappLoginError, setWhatsappLoginError] = useState<string | null>(null);
   const [telegramLinkStatus, setTelegramLinkStatus] = useState<string>('unknown');
   const [telegramBotUsername, setTelegramBotUsername] = useState<string | null>(null);
   const [telegramLinkError, setTelegramLinkError] = useState<string | null>(null);
@@ -1947,33 +1943,6 @@ export function useGateway() {
         break;
       }
 
-      case 'whatsapp.qr': {
-        const d = data as { qr: string };
-        setWhatsappQr(d.qr);
-        break;
-      }
-
-      case 'whatsapp.login_status': {
-        const d = data as { status: string; error?: string };
-        setWhatsappLoginStatus(d.status);
-        if (d.status === 'failed') {
-          setWhatsappLoginError(d.error || 'WhatsApp login failed');
-          setWhatsappQr(null);
-          onNotifiableEventRef.current?.({ type: 'whatsapp.status', status: 'failed' });
-          break;
-        }
-        if (d.status === 'connecting' || d.status === 'qr_ready' || d.status === 'connected' || d.status === 'disconnected' || d.status === 'not_linked') {
-          setWhatsappLoginError(null);
-        }
-        if (d.status === 'connected' || d.status === 'failed' || d.status === 'disconnected') {
-          setWhatsappQr(null);
-        }
-        if (d.status === 'connected' || d.status === 'disconnected') {
-          onNotifiableEventRef.current?.({ type: 'whatsapp.status', status: d.status });
-        }
-        break;
-      }
-
       case 'telegram.link_status': {
         const d = data as { status: string; botUsername?: string };
         if (d.status === 'linked') {
@@ -2392,7 +2361,7 @@ export function useGateway() {
   }, [rpc]);
 
   const getSecuritySenders = useCallback(async () => {
-    return await rpc('security.senders.list') as { telegram: string[]; whatsapp: string[] };
+    return await rpc('security.senders.list') as { telegram: string[] };
   }, [rpc]);
 
   const addSender = useCallback(async (channel: string, senderId: string) => {
@@ -2430,7 +2399,6 @@ export function useGateway() {
   const getToolPolicies = useCallback(async () => {
     return await rpc('security.tools.get') as {
       global: { allow?: string[]; deny?: string[] };
-      whatsapp: { allow?: string[]; deny?: string[] };
       telegram: { allow?: string[]; deny?: string[] };
     };
   }, [rpc]);
@@ -2443,34 +2411,12 @@ export function useGateway() {
   const getPathPolicies = useCallback(async () => {
     return await rpc('security.paths.get') as {
       global: { allowed: string[]; denied: string[]; alwaysDenied: string[] };
-      whatsapp: { allowed: string[]; denied: string[] };
       telegram: { allowed: string[]; denied: string[] };
     };
   }, [rpc]);
 
   const setPathPolicy = useCallback(async (target: string, allowed?: string[], denied?: string[]) => {
     await rpc('security.paths.set', { target, allowed, denied });
-  }, [rpc]);
-
-  const whatsappCheckStatus = useCallback(async () => {
-    const res = await rpc('channels.whatsapp.status') as { linked: boolean };
-    setWhatsappLoginStatus(res.linked ? 'connected' : 'not_linked');
-    if (!res.linked) setWhatsappLoginError(null);
-    return res;
-  }, [rpc]);
-
-  const whatsappLogin = useCallback(async () => {
-    setWhatsappLoginStatus('connecting');
-    setWhatsappQr(null);
-    setWhatsappLoginError(null);
-    return await rpc('channels.whatsapp.login', undefined, 10000) as { success: boolean; started?: boolean; inProgress?: boolean; selfJid?: string; error?: string };
-  }, [rpc]);
-
-  const whatsappLogout = useCallback(async () => {
-    await rpc('channels.whatsapp.logout');
-    setWhatsappLoginStatus('not_linked');
-    setWhatsappQr(null);
-    setWhatsappLoginError(null);
   }, [rpc]);
 
   const telegramCheckStatus = useCallback(async () => {
@@ -2748,12 +2694,6 @@ export function useGateway() {
     setToolPolicy,
     getPathPolicies,
     setPathPolicy,
-    whatsappQr,
-    whatsappLoginStatus,
-    whatsappLoginError,
-    whatsappCheckStatus,
-    whatsappLogin,
-    whatsappLogout,
     telegramLinkStatus,
     telegramBotUsername,
     telegramLinkError,

@@ -60,11 +60,11 @@ type Props = {
   isDragging: boolean;
   gateway: ReturnType<typeof useGateway>;
   tabState: ReturnType<typeof useTabs>;
-  selectedChannel: 'whatsapp' | 'telegram';
+  selectedChannel: 'telegram';
   onFocusGroup: () => void;
   onNavigateSettings: () => void;
   onViewSession: (sessionId: string, channel?: string, chatId?: string, chatType?: string) => void;
-  onSwitchChannel: (ch: 'whatsapp' | 'telegram') => void;
+  onSwitchChannel: (ch: 'telegram') => void;
   onSetupChat: (prompt: string) => void;
   onNavClick: (navId: string) => void;
   onNewTerminal?: () => void;

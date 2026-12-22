@@ -13,7 +13,6 @@ const MEMORY_ORIGINS = [
   'scheduled_task',
   'desktop_user',
   'telegram_user',
-  'whatsapp_user',
   'user_initiated',
 ] as const;
 
@@ -29,7 +28,6 @@ function classifySessionOrigin(channel?: string | null, chatId?: string | null):
   }
   if (channel === 'desktop') return 'desktop_user';
   if (channel === 'telegram') return 'telegram_user';
-  if (channel === 'whatsapp') return 'whatsapp_user';
   return 'other';
 }
 
@@ -43,10 +41,8 @@ function originFilterSql(origin: MemoryOrigin): { clause: string; params: unknow
       return { clause: 's.channel = ?', params: ['desktop'] };
     case 'telegram_user':
       return { clause: 's.channel = ?', params: ['telegram'] };
-    case 'whatsapp_user':
-      return { clause: 's.channel = ?', params: ['whatsapp'] };
     case 'user_initiated':
-      return { clause: "s.channel IN ('desktop','telegram','whatsapp')", params: [] };
+      return { clause: "s.channel IN ('desktop','telegram')", params: [] };
   }
 }
 
@@ -235,8 +231,8 @@ For research docs, use research_view / research_add / research_update instead.`,
     source: z.enum(MEMORY_SOURCES).optional().describe("What to search: 'all' (default), 'sessions' (conversations only), 'journals' (daily memory files)"),
     after: z.string().optional().describe('Only results after this date. Supports: "today", "yesterday", "7d", "30d", or ISO date "2026-04-10"'),
     before: z.string().optional().describe('Only results before this date. Same formats as after.'),
-    channel: z.string().optional().describe('Filter sessions by channel: desktop, telegram, whatsapp'),
-    origin: z.enum(MEMORY_ORIGINS).optional().describe('Filter by origin: desktop_user, telegram_user, whatsapp_user, pulse, scheduled_task, user_initiated'),
+    channel: z.string().optional().describe('Filter sessions by channel: desktop, telegram'),
+    origin: z.enum(MEMORY_ORIGINS).optional().describe('Filter by origin: desktop_user, telegram_user, pulse, scheduled_task, user_initiated'),
     limit: z.number().optional().describe('Max results to return (default 10, max 30)'),
     sort: z.enum(['recent', 'relevant']).optional().describe("Sort order. Default: 'relevant' when query provided, 'recent' when browsing"),
   },

@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import type { Tab } from '../hooks/useTabs';
 import { isChatTab, isFileTab, isDiffTab, isTerminalTab } from '../hooks/useTabs';
-import { whatsappImg, telegramImg } from '../assets';
+import { telegramImg } from '../assets';
 import type { SessionState } from '../hooks/useGateway';
 import { useDraggable, useDroppable } from '@dnd-kit/core';
 import { cn } from '@/lib/utils';
@@ -35,7 +35,6 @@ function getFileIcon(filePath: string) {
 
 function getTabIcon(tab: Tab) {
   if (isChatTab(tab)) {
-    if (tab.channel === 'whatsapp') return <img src={whatsappImg} className="w-3 h-3" alt="W" />;
     if (tab.channel === 'telegram') return <img src={telegramImg} className="w-3 h-3" alt="T" />;
     return <MessageSquare className="w-3 h-3" />;
   }

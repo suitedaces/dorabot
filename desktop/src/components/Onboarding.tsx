@@ -1,6 +1,6 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { dorabotComputerImg, dorabotImg, whatsappImg, telegramImg } from '../assets';
+import { dorabotComputerImg, dorabotImg, telegramImg } from '../assets';
 import { DorabotSprite } from './DorabotSprite';
 import type { useGateway } from '../hooks/useGateway';
 import { ProviderSetup } from './ProviderSetup';
@@ -9,7 +9,6 @@ import { TextGenerateEffect } from './aceternity/text-generate-effect';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { QRCodeSVG } from 'qrcode.react';
 import {
   Check, Loader2, Monitor, Hand, HardDrive, ChevronRight, ChevronLeft,
   MessageSquare, Sparkles, Brain, Zap, LayoutGrid, ArrowRight,
@@ -757,7 +756,7 @@ function ChannelsStep({
   onSkip: () => void;
   onBack: () => void;
 }) {
-  const [activeChannel, setActiveChannel] = useState<'none' | 'telegram' | 'whatsapp'>('none');
+  const [activeChannel, setActiveChannel] = useState<'none' | 'telegram'>('none');
 
   return (
     <div className="space-y-5">
@@ -783,26 +782,11 @@ function ChannelsStep({
             status={gateway.telegramLinkStatus === 'linked' ? 'connected' : undefined}
             onClick={() => setActiveChannel('telegram')}
           />
-          <ChannelCard
-            icon={<img src={whatsappImg} className="w-5 h-5" alt="" />}
-            name="WhatsApp"
-            description="link your WhatsApp account"
-            status={gateway.whatsappLoginStatus === 'connected' ? 'connected' : undefined}
-            onClick={() => setActiveChannel('whatsapp')}
-          />
         </div>
       )}
 
       {activeChannel === 'telegram' && (
         <InlineTelegramSetup
-          gateway={gateway}
-          onBack={() => setActiveChannel('none')}
-          onDone={() => setActiveChannel('none')}
-        />
-      )}
-
-      {activeChannel === 'whatsapp' && (
-        <InlineWhatsAppSetup
           gateway={gateway}
           onBack={() => setActiveChannel('none')}
           onDone={() => setActiveChannel('none')}
@@ -984,117 +968,6 @@ function InlineTelegramSetup({
             link Telegram
           </Button>
         </div>
-      </CardContent>
-    </Card>
-  );
-}
-
-function InlineWhatsAppSetup({
-  gateway,
-  onBack,
-  onDone,
-}: {
-  gateway: ReturnType<typeof useGateway>;
-  onBack: () => void;
-  onDone: () => void;
-}) {
-  const [localError, setLocalError] = useState<string | null>(null);
-
-  useEffect(() => {
-    gateway.whatsappCheckStatus().catch(() => {});
-  }, [gateway.whatsappCheckStatus]);
-
-  const handleLogin = async () => {
-    setLocalError(null);
-    try {
-      const res = await gateway.whatsappLogin();
-      if (!res.success) setLocalError(res.error || 'login failed');
-    } catch (err) {
-      setLocalError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const loginStatus = gateway.whatsappLoginStatus;
-  const qr = gateway.whatsappQr;
-
-  if (loginStatus === 'connected') {
-    return (
-      <Card className="bg-card/80 backdrop-blur border-success/30">
-        <CardContent className="p-4">
-          <div className="flex items-center gap-2">
-            <Check className="w-4 h-4 text-success" />
-            <span className="text-xs font-semibold">WhatsApp linked</span>
-          </div>
-          <Button variant="ghost" size="sm" className="mt-2 h-7 text-[11px]" onClick={onDone}>
-            done
-          </Button>
-        </CardContent>
-      </Card>
-    );
-  }
-
-  if (loginStatus === 'connecting' || loginStatus === 'qr_ready') {
-    return (
-      <Card className="bg-card/80 backdrop-blur border-border">
-        <CardContent className="p-4">
-          <button
-            onClick={onBack}
-            className="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground transition-colors mb-3"
-          >
-            <ChevronLeft className="w-3 h-3" /> back to channels
-          </button>
-
-          <div className="flex flex-col items-center gap-3">
-            {qr ? (
-              <>
-                <div className="bg-white p-3 rounded-lg">
-                  <QRCodeSVG value={qr} size={180} />
-                </div>
-                <div className="text-center space-y-1">
-                  <div className="text-xs font-semibold">scan with WhatsApp</div>
-                  <div className="text-[10px] text-muted-foreground">
-                    open WhatsApp, settings, linked devices, link a device
-                  </div>
-                </div>
-              </>
-            ) : (
-              <div className="flex items-center gap-2 py-8">
-                <Loader2 className="w-4 h-4 animate-spin text-muted-foreground" />
-                <span className="text-xs text-muted-foreground">connecting to WhatsApp...</span>
-              </div>
-            )}
-            {localError && <div className="text-[11px] text-destructive">{localError}</div>}
-          </div>
-        </CardContent>
-      </Card>
-    );
-  }
-
-  return (
-    <Card className="bg-card/80 backdrop-blur border-border">
-      <CardContent className="p-4 space-y-3">
-        <button
-          onClick={onBack}
-          className="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground transition-colors"
-        >
-          <ChevronLeft className="w-3 h-3" /> back to channels
-        </button>
-
-        <div className="flex items-center gap-2">
-          <img src={whatsappImg} className="w-5 h-5" alt="" />
-          <span className="text-sm font-semibold">set up WhatsApp</span>
-        </div>
-
-        <p className="text-[10px] text-muted-foreground">
-          link your WhatsApp account by scanning a QR code
-        </p>
-
-        {localError && <div className="text-[11px] text-destructive">{localError}</div>}
-
-        <Button size="sm" className="h-8 text-xs px-4 w-full" onClick={handleLogin}>
-          <Smartphone className="w-3 h-3 mr-1.5" />
-          link WhatsApp
-        </Button>
       </CardContent>
     </Card>
   );

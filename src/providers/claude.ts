@@ -1066,6 +1066,7 @@ export class ClaudeProvider implements Provider {
       async backgroundTask(toolUseId: string) { return (await queryRef?.backgroundTasks(toolUseId)) ?? false; },
       async setModel(model: string) { await queryRef?.setModel(model); },
       async setFastMode(on: boolean) { await queryRef?.applyFlagSettings({ fastMode: on }); },
+      async setEffort(level: string) { await queryRef?.applyFlagSettings({ effortLevel: level as any }); },
       async setPermissionMode(mode: string) { await queryRef?.setPermissionMode(mode as any); },
       async stopTask(taskId: string) { await (queryRef as any)?.stopTask?.(taskId); },
       async mcpServerStatus() { return queryRef?.mcpServerStatus() ?? []; },

@@ -251,6 +251,14 @@ export class GatewayManager {
     }
   }
 
+  // tell the gateway the mac is about to sleep or just woke (packaged builds only: dev spawns plain node)
+  notifyPower(state: 'suspend' | 'resume'): void {
+    const p = this.process as UtilityProcess | null;
+    if (p && typeof (p as any).postMessage === 'function') {
+      try { (p as any).postMessage({ type: 'power', state }); } catch { /* gateway gone */ }
+    }
+  }
+
   stop(): void {
     this.stopping = true;
     if (!this.process) return;

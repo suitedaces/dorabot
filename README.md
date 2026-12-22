@@ -18,7 +18,7 @@
 
 ### See it in action
 
-The agent manages its own goals, tracks research, messages you on Telegram and WhatsApp, runs scheduled tasks, and remembers everything across sessions.
+The agent manages its own goals, tracks research, messages you on Telegram, runs scheduled tasks, and remembers everything across sessions.
 
 https://github.com/user-attachments/assets/2ec5dd22-7b47-4ec0-a60b-62380e560bd0
 
@@ -57,7 +57,7 @@ The agent creates and maintains its own research for you. Topics tracked, catego
 
 ## Multi-Channel Messaging
 
-Same agent on WhatsApp and Telegram, with the same memory and context as desktop sessions. Send text, photos, voice, and documents.
+Same agent on Telegram, with the same memory and context as desktop sessions. Send text, photos, voice, and documents.
 
 <img src="gifs/channels.gif" width="800" />
 

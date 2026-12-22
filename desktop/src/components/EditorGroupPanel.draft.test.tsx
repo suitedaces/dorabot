@@ -94,7 +94,7 @@ function Harness() {
       isDragging={false}
       gateway={gateway as any}
       tabState={tabState as any}
-      selectedChannel="whatsapp"
+      selectedChannel="telegram"
       onFocusGroup={() => {}}
       onNavigateSettings={() => {}}
       onViewSession={() => {}}
