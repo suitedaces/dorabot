@@ -65,7 +65,7 @@ function chatTabCount(r: ReturnType<typeof setup>) {
   return r.result.current.tabs.tabs.filter(isChatTab).length;
 }
 
-// node 24 ships its own localStorage which shadows jsdom's; use a plain map
+// node 24 ships its own localStorage which shadows the test dom's; use a plain map
 function installStorage() {
   const map = new Map<string, string>();
   Object.defineProperty(globalThis, 'localStorage', {

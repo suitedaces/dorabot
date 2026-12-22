@@ -1,0 +1,12 @@
+# Snyk (https://snyk.io) policy file
+version: v1.25.1
+ignore:
+  SNYK-JS-DIFF-24169313:
+    - '*':
+        reason: >-
+          the recursion is in applyPatches(); dorabot only calls diffLines and
+          diffChars (desktop/src/lib/diff.ts). the fix is merged upstream and not
+          published yet; this expires so the check comes back if it still isn't.
+        expires: 2027-01-21T00:00:00.000Z
+        created: 2026-12-22T07:00:00.000Z
+patch: {}

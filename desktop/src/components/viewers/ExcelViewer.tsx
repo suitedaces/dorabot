@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import ExcelJS from 'exceljs';
+import readXlsxFile from 'read-excel-file/browser';
 
 type Props = {
   filePath: string;
@@ -92,19 +92,14 @@ export function ExcelViewer({ filePath, rpc }: Props) {
           bytes[i] = binaryString.charCodeAt(i);
         }
 
-        const workbook = new ExcelJS.Workbook();
-        await workbook.xlsx.load(bytes.buffer as ArrayBuffer);
-
-        const sheetData: SheetData[] = [];
-        workbook.eachSheet((worksheet) => {
-          const data: (string | number)[][] = [];
-          worksheet.eachRow({ includeEmpty: false }, (row) => {
-            const rowValues = row.values as (string | number | null)[];
-            // ExcelJS row.values is 1-indexed (index 0 is empty), skip it
-            data.push(rowValues.slice(1).map(v => v == null ? '' : v));
-          });
-          sheetData.push({ name: worksheet.name, data });
-        });
+        const workbook = await readXlsxFile(bytes);
+        const cell = (v: unknown): string | number =>
+          v == null ? '' : typeof v === 'number' || typeof v === 'string' ? v : v instanceof Date ? v.toLocaleString() : String(v);
+        const sheetData: SheetData[] = workbook.map(({ sheet, data }) => ({
+          name: sheet,
+          // blank rows are skipped, as before
+          data: data.filter(row => row.some(v => v != null && v !== '')).map(row => row.map(cell)),
+        }));
 
         setSheets(sheetData);
         setActiveSheet(0);
