@@ -106,13 +106,18 @@ async function main() {
     assert.ok(mapped.length >= 2, 'prompt mirror + answer delivered');
 
     console.log('3. long answer splits into several messages');
-    await rpc('chat.send', { chatId, prompt: 'Write about 7000 characters of markdown: 10 sections with headings, each with a paragraph containing **bold**, `code` and a [link](https://example.com), plus one fenced code block in the middle. No tools.' });
+    const firstResultAt = Date.now();
+    await rpc('chat.send', { chatId, prompt: 'First run `date` with Bash. Then write about 7000 characters of markdown: 10 sections with headings, each with a paragraph containing **bold**, `code` and a [link](https://example.com), plus one fenced code block in the middle.' });
     const before = mapped.length;
     await until(() => events.filter(e => e.event === 'agent.result' && e.data?.sessionKey === sk).length >= 2 ? true : undefined, 'turn 2 result', 300_000);
     await new Promise(r => setTimeout(r, 6000));
     const after = q('SELECT message_id FROM tg_msgmap WHERE session_key = ?', sk).length;
     console.log('   new messages for the long answer:', after - before);
     assert.ok(after - before >= 2, 'long answer split');
+    // the second turn joined the live run: it must still broadcast tool progress
+    const statuses = q("SELECT data FROM stream_events WHERE session_key = ? AND event_type = 'agent.status'", sk).map((r: any) => JSON.parse(r.data)).filter((d: any) => d.timestamp >= firstResultAt);
+    console.log('   statuses in the joined turn:', statuses.map((d: any) => d.status + (d.toolName ? ':' + d.toolName : '')).join(' '));
+    assert.ok(statuses.some((d: any) => d.status === 'tool_use'), 'joined turn broadcast tool progress');
 
     console.log('4. home pinned');
     const homeId = q("SELECT value FROM tg_kv WHERE key = ?", `home:${owner}`)[0]?.value;

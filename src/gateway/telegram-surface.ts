@@ -67,7 +67,9 @@ type Progress = {
   messageId?: number;
   creating?: Promise<void>;
   headline: string;
-  log: string[];
+  // every tool call of the turn, in order; the last one is running while toolRunning
+  log: Array<{ tool: string; detail?: string }>;
+  toolRunning: boolean;
   startedAt: number;
   lastEditAt: number;
   editTimer?: ReturnType<typeof setTimeout>;
@@ -338,6 +340,18 @@ export class TelegramSurface {
     return p;
   }
 
+  // "thinking" arrives before the prompt, so a topic can be born without a name: name it from the prompt
+  private async nameFromPrompt(sk: string, prompt: string) {
+    const tk = topicKeyFor(sk, this.sessionSource.get(sk));
+    if (tk.startsWith('schedule:')) return;
+    await this.topicCreating.get(tk);
+    const t = topics.bySession(tk);
+    if (!t || (t.title && t.title !== 'Session' && t.title !== 'New session')) return;
+    const name = titleFrom(prompt.replace(/\n\n\(sent from Telegram on the phone\)$/, ''));
+    await this.api.editForumTopic(Number(t.chatId), t.threadId, { name }).catch(() => {});
+    topics.rename(tk, name);
+  }
+
   private async nameTopicLater(sessionKey: string, text: string) {
     const t = topics.bySession(sessionKey);
     if (!t) return;
@@ -393,6 +407,7 @@ export class TelegramSurface {
       switch (ev.event) {
         case 'agent.user_message':
           if (sk && d.source) this.sessionSource.set(sk, d.source);
+          if (sk && d.prompt) void this.nameFromPrompt(sk, d.prompt);
           if (sk && !String(d.source || '').startsWith('telegram/') && this.mirrors(sk)) void this.mirrorPrompt(sk, d.prompt);
           break;
         case 'agent.status':
@@ -454,21 +469,26 @@ export class TelegramSurface {
     if (status === 'idle') return;
     let p = this.progress.get(sk);
     if (!p) {
-      p = { chatId: '', headline: 'Thinking', log: [], startedAt: Date.now(), lastEditAt: 0, silent: true };
+      p = { chatId: '', headline: 'Thinking', log: [], toolRunning: false, startedAt: Date.now(), lastEditAt: 0, silent: true };
       this.progress.set(sk, p);
       p.creating = this.createProgress(sk, p);
       for (const m of this.activeInbound.get(sk) || []) void react(this.api, m.chatId, m.messageId, '👨‍💻');
     }
     if (status === 'tool_use' && tool) {
-      const line = detail ? `${tool}: ${detail.replace(/\s+/g, ' ').slice(0, 160)}` : tool;
+      const name = tool.replace(/^mcp__[^_]+__/, '');
+      const clean = detail?.replace(/\s+/g, ' ').trim();
+      const last = p.log[p.log.length - 1];
+      // the detail arrives right after the bare tool name, for the same call
+      if (p.toolRunning && last && last.tool === name && !last.detail && clean) last.detail = clean;
+      else if (!(p.toolRunning && last && last.tool === name && last.detail === clean)) p.log.push({ tool: name, detail: clean });
+      p.toolRunning = true;
       p.headline = headlineFor(tool, detail);
-      // the detail arrives right after the bare tool name for the same call
-      if (p.log[p.log.length - 1] === tool) p.log[p.log.length - 1] = line;
-      else if (p.log[p.log.length - 1] !== line) p.log.push(line);
     } else if (status === 'responding') {
+      p.toolRunning = false;
       p.headline = 'Writing the answer';
-    } else if (status === 'thinking' && !p.log.length) {
-      p.headline = 'Thinking';
+    } else if (status === 'thinking') {
+      p.toolRunning = false;
+      if (!p.log.length) p.headline = 'Thinking';
     }
     this.scheduleProgressEdit(sk, p);
   }
@@ -485,11 +505,23 @@ export class TelegramSurface {
     } catch (err) { this.warn('progress', err); }
   }
 
+  // headline, then each tool call on its own line: the recent ones in view, older ones folded
   private progressText(p: Progress): Formatted {
     const mins = Math.floor((Date.now() - p.startedAt) / 60_000);
     const head = fmt(bold(p.headline), mins >= 1 ? ` · ${mins}m` : '');
     if (!p.log.length) return head;
-    return fmt(head, '\n', expandable(p.log.slice(-15).join('\n')));
+    const step = (e: { tool: string; detail?: string }, running: boolean): Formatted => {
+      const d = e.detail ? (e.detail.length > 90 ? e.detail.slice(0, 89) + '…' : e.detail) : '';
+      return fmt(running ? '⏳ ' : '✓ ', e.tool, d ? ' ' : '', d ? code(d) : '');
+    };
+    const VISIBLE = 6;
+    const lines = p.log.map((e, i) => step(e, p.toolRunning && i === p.log.length - 1));
+    const older = lines.slice(0, Math.max(0, lines.length - VISIBLE));
+    const recent = lines.slice(-VISIBLE);
+    const join = (ls: Formatted[]) => fmt(...ls.flatMap((l, i) => (i ? ['\n', l] : [l])));
+    return older.length
+      ? fmt(head, '\n', expandableOf(join(older)), '\n', join(recent))
+      : fmt(head, '\n', join(recent));
   }
 
   private scheduleProgressEdit(sk: string, p: Progress) {
@@ -977,6 +1009,11 @@ export class TelegramSurface {
 const deliveredTurns = new Set<string>();
 export function markDelivered(sessionKey: string) { deliveredTurns.add(sessionKey); }
 function consumeDelivered(sessionKey: string) { const had = deliveredTurns.has(sessionKey); deliveredTurns.delete(sessionKey); return had; }
+
+// a collapsed quote around already formatted text (keeps its own entities)
+function expandableOf(f: Formatted): Formatted {
+  return { text: f.text, entities: [{ type: 'expandable_blockquote', offset: 0, length: f.text.length } as Formatted['entities'][number], ...f.entities] };
+}
 
 function stopKeyboard(sk: string) { return new InlineKeyboard().text('Stop', `stop:${sk}`); }
 

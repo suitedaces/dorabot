@@ -474,6 +474,21 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
 
   // live session snapshots for instant hydration on subscribe
   const sessionSnapshots = new Map<string, import('./types.js').SessionSnapshot>();
+  function freshSnapshot(sessionKey: string): import('./types.js').SessionSnapshot {
+    return {
+      sessionKey, status: 'thinking', text: '',
+      currentTool: null, completedTools: [],
+      pendingApproval: null, pendingQuestion: null,
+      pendingQuestionStatus: null,
+      pendingQuestionUpdatedAt: null,
+      taskProgress: {},
+      activeWorktrees: [],
+      backgroundTasks: [],
+      capabilities: [],
+      pendingElicitation: null,
+      updatedAt: Date.now(),
+    };
+  }
 
   // stream event batching: accumulate agent.stream per client, flush every 16ms
   const streamBatches = new Map<WebSocket, { events: string[]; timer: ReturnType<typeof setTimeout> | null }>();
@@ -1804,19 +1819,7 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
       if (channel) activeRunChannels.set(sessionKey, channel);
       activeRunSources.set(sessionKey, source);
       // init snapshot
-      sessionSnapshots.set(sessionKey, {
-        sessionKey, status: 'thinking', text: '',
-        currentTool: null, completedTools: [],
-        pendingApproval: null, pendingQuestion: null,
-        pendingQuestionStatus: null,
-        pendingQuestionUpdatedAt: null,
-        taskProgress: {},
-        activeWorktrees: [],
-        backgroundTasks: [],
-        capabilities: [],
-        pendingElicitation: null,
-        updatedAt: Date.now(),
-      });
+      sessionSnapshots.set(sessionKey, freshSnapshot(sessionKey));
       broadcastStatus(sessionKey, 'thinking');
       broadcast({ event: 'status.update', data: { activeRun: true, source, sessionKey } });
       broadcastSessionUpdate(sessionKey);
@@ -2162,6 +2165,12 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
               sessionRegistry.setActiveRun(sessionKey, true);
               broadcast({ event: 'status.update', data: { activeRun: true, source, sessionKey } });
               broadcastSessionUpdate(sessionKey);
+            }
+            // a turn that joined the live run starts with no snapshot (the last turn's result cleared it):
+            // without one no status or tool progress is broadcast for the whole turn
+            if (evtType === 'message_start' && !parentId && !sessionSnapshots.has(sessionKey)) {
+              sessionSnapshots.set(sessionKey, freshSnapshot(sessionKey));
+              broadcastStatus(sessionKey, 'thinking');
             }
 
             // debug: log stream events
