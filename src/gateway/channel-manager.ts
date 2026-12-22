@@ -1,30 +1,21 @@
 import type { Config } from '../config.js';
-import type { InboundMessage, ChannelStatus } from '../channels/types.js';
-import { startWhatsAppMonitor, type WhatsAppMonitorHandle } from '../channels/whatsapp/monitor.js';
-import { startTelegramMonitor, type TelegramMonitorHandle } from '../channels/telegram/monitor.js';
+import type { ChannelStatus } from '../channels/types.js';
+import type { TgStatus } from '../channels/telegram/monitor.js';
 
-// unified request types (superset of both channels)
-export type ApprovalRequest = {
-  requestId: string;
-  toolName: string;
-  input: Record<string, unknown>;
-  chatId?: string;
-};
-
-export type QuestionRequest = {
-  requestId: string;
-  chatId: string;
-  question: string;
-  options: { label: string; description?: string }[];
+// telegram runs as a surface over gateway events (gateway/telegram-surface.ts); this only starts,
+// stops and reports it
+export type TelegramRunner = {
+  start: () => Promise<void>;
+  stop: () => Promise<void>;
+  status: () => TgStatus;
+  onStatus: (fn: (s: TgStatus) => void) => void;
+  restart: () => void;
 };
 
 export type ChannelManagerOptions = {
   config: Config;
-  onMessage: (msg: InboundMessage) => Promise<void>;
-  onCommand?: (channel: string, cmd: string, chatId: string) => Promise<string | void>;
-  onApprovalResponse?: (requestId: string, approved: boolean, reason?: string) => void;
-  onQuestionResponse?: (requestId: string, selectedIndex: number, label: string) => void;
   onStatus?: (status: ChannelStatus) => void;
+  telegram?: () => TelegramRunner | null;
 };
 
 type ChannelState = {
@@ -34,91 +25,40 @@ type ChannelState = {
   accountId: string;
   lastError: string | null;
   stop: (() => Promise<void>) | null;
-  sendApprovalRequest?: (req: any) => Promise<void>;
-  sendQuestion?: (req: QuestionRequest) => Promise<void>;
 };
 
 export class ChannelManager {
   private config: Config;
-  private onMessage: (msg: InboundMessage) => Promise<void>;
   private onStatus?: (status: ChannelStatus) => void;
-  private onApprovalResponse?: (requestId: string, approved: boolean, reason?: string) => void;
-  private onQuestionResponse?: (requestId: string, selectedIndex: number, label: string) => void;
+  private telegram?: () => TelegramRunner | null;
+  private telegramListening = false;
   private channels = new Map<string, ChannelState>();
-
-  private onCommand?: (channel: string, cmd: string, chatId: string) => Promise<string | void>;
 
   constructor(opts: ChannelManagerOptions) {
     this.config = opts.config;
-    this.onMessage = opts.onMessage;
-    this.onCommand = opts.onCommand;
-    this.onApprovalResponse = opts.onApprovalResponse;
-    this.onQuestionResponse = opts.onQuestionResponse;
     this.onStatus = opts.onStatus;
+    this.telegram = opts.telegram;
   }
 
   async startChannel(channelId: string): Promise<void> {
-    if (this.channels.get(channelId)?.running) return;
+    const existing = this.channels.get(channelId);
+    if (existing?.running) {
+      // running but not connected: kick polling instead of doing nothing
+      if (channelId === 'telegram' && !existing.connected) this.telegram?.()?.restart();
+      return;
+    }
 
-    const state: ChannelState = {
-      id: channelId,
-      running: false,
-      connected: false,
-      accountId: '',
-      lastError: null,
-      stop: null,
-    };
+    const state: ChannelState = { id: channelId, running: false, connected: false, accountId: '', lastError: null, stop: null };
     this.channels.set(channelId, state);
 
     try {
-      if (channelId === 'whatsapp') {
-        await this.startWhatsApp(state);
-      } else if (channelId === 'telegram') {
-        await this.startTelegram(state);
-      } else {
-        throw new Error(`Unknown channel: ${channelId}`);
-      }
+      if (channelId !== 'telegram') throw new Error(`Unknown channel: ${channelId}`);
+      await this.startTelegram(state);
     } catch (err) {
       state.lastError = err instanceof Error ? err.message : String(err);
       state.running = false;
       this.emitStatus(state);
     }
-  }
-
-  private async startWhatsApp(state: ChannelState): Promise<void> {
-    const waConfig = this.config.channels?.whatsapp;
-    if (!waConfig?.enabled) {
-      state.lastError = 'WhatsApp not enabled in config';
-      return;
-    }
-
-    state.accountId = waConfig.accountId || '';
-    state.running = true;
-    this.emitStatus(state);
-
-    const result = await startWhatsAppMonitor({
-      authDir: waConfig.authDir,
-      accountId: waConfig.accountId,
-      allowFrom: waConfig.allowFrom,
-      groupPolicy: waConfig.groupPolicy,
-      onMessage: async (raw) => {
-        const msg = raw as InboundMessage;
-        state.connected = true;
-        state.lastError = null;
-        await this.onMessage(msg);
-      },
-      onCommand: this.onCommand
-        ? async (cmd, chatId) => this.onCommand!('whatsapp', cmd, chatId)
-        : undefined,
-      onApprovalResponse: this.onApprovalResponse,
-      onQuestionResponse: this.onQuestionResponse,
-    });
-
-    state.connected = true;
-    state.stop = result.stop;
-    state.sendApprovalRequest = result.sendApprovalRequest;
-    state.sendQuestion = result.sendQuestion;
-    this.emitStatus(state);
   }
 
   private async startTelegram(state: ChannelState): Promise<void> {
@@ -127,44 +67,35 @@ export class ChannelManager {
       state.lastError = 'Telegram not enabled in config';
       return;
     }
-
+    const runner = this.telegram?.();
+    if (!runner) throw new Error('telegram surface not available');
     state.accountId = tgConfig.accountId || '';
     state.running = true;
-    this.emitStatus(state);
-
-    const result = await startTelegramMonitor({
-      tokenFile: tgConfig.tokenFile,
-      accountId: tgConfig.accountId,
-      allowFrom: tgConfig.allowFrom,
-      groupPolicy: tgConfig.groupPolicy,
-      onMessage: async (raw) => {
-        const msg = raw as InboundMessage;
-        state.connected = true;
-        state.lastError = null;
-        await this.onMessage(msg);
-      },
-      onCommand: this.onCommand
-        ? async (cmd, chatId) => this.onCommand!('telegram', cmd, chatId)
-        : undefined,
-      onApprovalResponse: this.onApprovalResponse,
-      onQuestionResponse: this.onQuestionResponse,
-    });
-
-    state.connected = true;
-    state.stop = result.stop;
-    state.sendApprovalRequest = result.sendApprovalRequest;
-    state.sendQuestion = result.sendQuestion;
+    if (!this.telegramListening) {
+      this.telegramListening = true;
+      // status follows real polling, not the moment we asked it to start
+      runner.onStatus((st) => {
+        const cur = this.channels.get('telegram');
+        if (!cur?.running) return;
+        cur.connected = st.connected;
+        cur.lastError = st.error;
+        this.emitStatus(cur);
+      });
+    }
+    await runner.start();
+    const st = runner.status();
+    state.connected = st.connected;
+    state.lastError = st.error;
+    state.stop = () => runner.stop();
     this.emitStatus(state);
   }
 
   async stopChannel(channelId: string): Promise<void> {
     const state = this.channels.get(channelId);
     if (!state) return;
-
     if (state.stop) {
       try { await state.stop(); } catch {}
     }
-
     state.running = false;
     state.connected = false;
     state.stop = null;
@@ -172,54 +103,11 @@ export class ChannelManager {
   }
 
   async startAll(): Promise<void> {
-    const promises: Promise<void>[] = [];
-
-    if (this.config.channels?.whatsapp?.enabled) {
-      promises.push(this.startChannel('whatsapp'));
-    }
-    if (this.config.channels?.telegram?.enabled) {
-      promises.push(this.startChannel('telegram'));
-    }
-
-    await Promise.allSettled(promises);
+    if (this.config.channels?.telegram?.enabled) await this.startChannel('telegram');
   }
 
   async stopAll(): Promise<void> {
-    const promises = Array.from(this.channels.keys()).map(id => this.stopChannel(id));
-    await Promise.allSettled(promises);
-  }
-
-  async sendApprovalRequest(req: ApprovalRequest, targetChannel?: string): Promise<void> {
-    if (targetChannel) {
-      const ch = this.channels.get(targetChannel);
-      if (ch?.connected && ch.sendApprovalRequest) {
-        await ch.sendApprovalRequest(req);
-        return;
-      }
-    }
-    // fallback: send to all connected channels
-    for (const ch of this.channels.values()) {
-      if (ch.connected && ch.sendApprovalRequest) {
-        try { await ch.sendApprovalRequest(req); } catch {}
-      }
-    }
-  }
-
-  async sendQuestion(req: QuestionRequest, targetChannel?: string): Promise<void> {
-    if (targetChannel) {
-      const ch = this.channels.get(targetChannel);
-      if (ch?.connected && ch.sendQuestion) {
-        await ch.sendQuestion(req);
-        return;
-      }
-    }
-    // fallback: send to first connected channel with question support
-    for (const ch of this.channels.values()) {
-      if (ch.connected && ch.sendQuestion) {
-        await ch.sendQuestion(req);
-        return;
-      }
-    }
+    await Promise.allSettled(Array.from(this.channels.keys()).map(id => this.stopChannel(id)));
   }
 
   getStatuses(): ChannelStatus[] {

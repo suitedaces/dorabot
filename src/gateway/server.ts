@@ -34,14 +34,14 @@ import { checkSkillEligibility, loadAllSkills, findSkillByName } from '../skills
 import { applyPersistedSkillEnv, getSkillEnvStatus, saveSkillEnv } from '../skills/env.js';
 import { builtInAgents, getAllAgents } from '../agents/definitions.js';
 import { getWorktreeStats, removeWorktree } from '../worktree/manager.js';
-import type { InboundMessage } from '../channels/types.js';
+
 import { getAllChannelStatuses } from '../channels/index.js';
-import { loginWhatsApp, logoutWhatsApp, isWhatsAppLinked } from '../channels/whatsapp/login.js';
-import { getDefaultAuthDir } from '../channels/whatsapp/session.js';
 import { validateTelegramToken } from '../channels/telegram/bot.js';
 import { getDb } from '../db.js';
 import { insertEvent, queryEventsBySessionCursor, deleteEventsUpToSeq, cleanupOldEvents } from './event-log.js';
 import { getChannelHandler } from '../tools/messaging.js';
+import { TelegramSurface, markDelivered, type SurfaceBridge, type HomeData, type ModelChoice } from './telegram-surface.js';
+import { installConsoleRedaction } from '../lib/redact.js';
 import { closeBrowser } from '../browser/manager.js';
 import { rememberFsWatchEvent, type FsWatchEvent } from './fs-watch-events.js';
 import { setScheduler, setBrowserConfig } from '../tools/index.js';
@@ -231,61 +231,7 @@ async function installSkillFromRepoTarball(repo: string, skillPath: string, inst
   }
 }
 
-// ── Tool status display maps ──────────────────────────────────────────
-// Used to build the live status message shown on Telegram/WhatsApp while the agent works.
-// Output is markdown that gets converted to HTML by markdownToTelegramHtml().
-
-const TOOL_EMOJI: Record<string, string> = {
-  Read: '📄', Write: '📝', Edit: '✏️',
-  Glob: '📂', Grep: '🔍', Bash: '⚡',
-  WebFetch: '🌐', WebSearch: '🔎', Task: '🤖',
-  AskUserQuestion: '💬', TodoWrite: '📋',
-  NotebookEdit: '📓', message: '💬',
-  screenshot: '📸', browser: '🌐',
-  schedule: '⏰', list_schedule: '⏰',
-  update_schedule: '⏰', cancel_schedule: '⏰',
-  projects_view: '📋', projects_add: '📋', projects_update: '📋', projects_delete: '📋',
-  tasks_view: '✅', tasks_add: '✅', tasks_update: '✅', tasks_done: '✅', tasks_delete: '✅',
-};
-
-const TOOL_LABEL: Record<string, string> = {
-  Read: 'Read', Write: 'Wrote', Edit: 'Edited',
-  Glob: 'Searched files', Grep: 'Searched', Bash: 'Ran',
-  WebFetch: 'Fetched', WebSearch: 'Searched web', Task: 'Ran task',
-  AskUserQuestion: 'Asked a question', TodoWrite: 'Updated tasks',
-  NotebookEdit: 'Edited notebook', message: 'Replied',
-  screenshot: 'Took screenshot', browser: 'Browsed',
-  schedule: 'Scheduled', list_schedule: 'Listed schedule',
-  update_schedule: 'Updated schedule', cancel_schedule: 'Cancelled schedule',
-  projects_view: 'Checked projects', projects_add: 'Added project', projects_update: 'Updated project', projects_delete: 'Deleted project',
-  tasks_view: 'Checked tasks', tasks_add: 'Added task', tasks_update: 'Updated task', tasks_done: 'Completed task', tasks_delete: 'Deleted task',
-};
-
-const TOOL_ACTIVE_LABEL: Record<string, string> = {
-  Read: 'Reading', Write: 'Writing', Edit: 'Editing',
-  Glob: 'Searching files', Grep: 'Searching', Bash: 'Running',
-  WebFetch: 'Fetching', WebSearch: 'Searching web', Task: 'Running task',
-  AskUserQuestion: 'Asking', TodoWrite: 'Updating tasks',
-  NotebookEdit: 'Editing notebook', message: 'Replying',
-  screenshot: 'Taking screenshot', browser: 'Browsing',
-  schedule: 'Scheduling', list_schedule: 'Listing schedule',
-  update_schedule: 'Updating schedule', cancel_schedule: 'Cancelling schedule',
-  projects_view: 'Checking projects', projects_add: 'Adding project', projects_update: 'Updating project', projects_delete: 'Deleting project',
-  tasks_view: 'Checking tasks', tasks_add: 'Adding task', tasks_update: 'Updating task', tasks_done: 'Completing task', tasks_delete: 'Deleting task',
-};
-
-// Plural labels when multiple consecutive same-tool calls are grouped
-const TOOL_PLURAL: Record<string, (n: number) => string> = {
-  Read: (n) => `Read ${n} files`,
-  Write: (n) => `Wrote ${n} files`,
-  Edit: (n) => `Edited ${n} files`,
-  Grep: (n) => `Ran ${n} searches`,
-  Bash: (n) => `Ran ${n} commands`,
-  Task: (n) => `Ran ${n} sub-tasks`,
-  WebFetch: (n) => `Fetched ${n} pages`,
-  WebSearch: (n) => `Ran ${n} web searches`,
-  browser: (n) => `Performed ${n} browser actions`,
-};
+// ── tool details shown in session snapshots ──
 
 function shortPath(p: string): string {
   if (!p) return '';
@@ -319,96 +265,6 @@ function extractToolDetail(name: string, input: Record<string, unknown>): string
 }
 
 type ToolEntry = { name: string; detail: string };
-type ToolGroup = { name: string; entries: ToolEntry[] };
-
-/** Group consecutive tools with the same name */
-function groupConsecutiveTools(entries: ToolEntry[]): ToolGroup[] {
-  const groups: ToolGroup[] = [];
-  for (const entry of entries) {
-    const last = groups[groups.length - 1];
-    if (last && last.name === entry.name) {
-      last.entries.push(entry);
-    } else {
-      groups.push({ name: entry.name, entries: [entry] });
-    }
-  }
-  return groups;
-}
-
-/** Wrap detail text in backticks for inline code rendering, stripping any existing backticks */
-function fmtDetail(detail: string): string {
-  if (!detail) return '';
-  const clean = detail.replace(/`/g, "'");
-  return ` \`${clean}\``;
-}
-
-/** Format a group of completed tool calls into a single status line */
-function formatCompletedGroup(g: ToolGroup): string {
-  const emoji = TOOL_EMOJI[g.name] || '✓';
-
-  if (g.name === 'message') return `✓ 💬 Replied`;
-
-  if (g.entries.length === 1) {
-    const label = TOOL_LABEL[g.name] || g.name;
-    return `✓ ${emoji} ${label}${fmtDetail(g.entries[0].detail)}`;
-  }
-
-  // Multiple consecutive calls — use plural summary
-  const count = g.entries.length;
-  const pluralFn = TOOL_PLURAL[g.name];
-  const text = pluralFn ? pluralFn(count) : `${TOOL_LABEL[g.name] || g.name} ×${count}`;
-  return `✓ ${emoji} ${text}`;
-}
-
-/**
- * Build a user-friendly status message shown on channels while the agent works.
- *
- * Features:
- * - Groups consecutive same-tool calls (e.g. "Read 3 files" instead of 3 lines)
- * - Collapses older steps when there are many ("...5 earlier steps")
- * - Uses markdown formatting: `code` for file paths/commands, _italic_ for collapsed hint
- * - Separates completed steps from the active step visually
- */
-function buildToolStatusText(completed: ToolEntry[], current: ToolEntry | null): string {
-  const lines: string[] = [];
-
-  const groups = groupConsecutiveTools(completed);
-
-  // Collapse older groups if there are many — keep last 4 visible
-  const MAX_VISIBLE = 4;
-  let visibleGroups = groups;
-  let hiddenSteps = 0;
-
-  if (groups.length > MAX_VISIBLE) {
-    const hidden = groups.slice(0, groups.length - MAX_VISIBLE);
-    hiddenSteps = hidden.reduce((sum, g) => sum + g.entries.length, 0);
-    visibleGroups = groups.slice(groups.length - MAX_VISIBLE);
-  }
-
-  if (hiddenSteps > 0) {
-    lines.push(`_...${hiddenSteps} earlier step${hiddenSteps === 1 ? '' : 's'}_`);
-  }
-
-  for (const g of visibleGroups) {
-    lines.push(formatCompletedGroup(g));
-  }
-
-  if (current) {
-    // Visual separator between completed and active
-    if (lines.length > 0) lines.push('');
-
-    if (current.name === 'message') {
-      lines.push(`⏳ 💬 Replying...`);
-    } else {
-      const emoji = TOOL_EMOJI[current.name] || '⏳';
-      const label = TOOL_ACTIVE_LABEL[current.name] || current.name;
-      lines.push(`⏳ ${emoji} ${label}${fmtDetail(current.detail)}...`);
-    }
-  }
-
-  return lines.join('\n');
-}
-
 type GhErrorFlags = {
   ghMissing?: boolean;
   ghAuthError?: boolean;
@@ -571,6 +427,8 @@ export type Gateway = {
 };
 
 export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
+  // bot tokens and similar secrets never reach the log file
+  installConsoleRedaction();
   const { config } = opts;
   const socketPath = opts.socketPath || GATEWAY_SOCKET_PATH;
   const startedAt = Date.now();
@@ -616,6 +474,21 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
 
   // live session snapshots for instant hydration on subscribe
   const sessionSnapshots = new Map<string, import('./types.js').SessionSnapshot>();
+  function freshSnapshot(sessionKey: string): import('./types.js').SessionSnapshot {
+    return {
+      sessionKey, status: 'thinking', text: '',
+      currentTool: null, completedTools: [],
+      pendingApproval: null, pendingQuestion: null,
+      pendingQuestionStatus: null,
+      pendingQuestionUpdatedAt: null,
+      taskProgress: {},
+      activeWorktrees: [],
+      backgroundTasks: [],
+      capabilities: [],
+      pendingElicitation: null,
+      updatedAt: Date.now(),
+    };
+  }
 
   // stream event batching: accumulate agent.stream per client, flush every 16ms
   const streamBatches = new Map<WebSocket, { events: string[]; timer: ReturnType<typeof setTimeout> | null }>();
@@ -673,6 +546,8 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
   }, CLIENT_HEARTBEAT_SWEEP_MS);
   heartbeatSweepTimer.unref?.();
 
+  let telegramSurface: TelegramSurface | null = null;
+
   const broadcast = (event: WsEvent): void => {
     const sk = (event.data as any)?.sessionKey as string | undefined;
 
@@ -707,6 +582,8 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
         ws.send(data);
       }
     }
+    // telegram renders the same session events the desktop does
+    if (telegramSurface) telegramSurface.handleEvent(event);
   };
 
   function broadcastStatus(sessionKey: string, status: string, toolName?: string, toolDetail?: string) {
@@ -945,7 +822,6 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
 
   const IDLE_TIMEOUT_MS = 4 * 60 * 60 * 1000; // 4h
   // status messages sent to channels while agent is working
-  const statusMessages = new Map<string, { channel: string; chatId: string; messageId: string }>();
   // remember the owner's chat ID per channel so the agent can reach them cross-channel
   const ownerChatIdsFile = OWNER_CHAT_IDS_PATH;
   const ownerChatIds = new Map<string, string>();
@@ -961,9 +837,6 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
   } catch {}
 
   // seed from config allowFrom[0] for channels that aren't already known
-  if (config.channels?.whatsapp?.enabled && config.channels.whatsapp.allowFrom?.[0] && !ownerChatIds.has('whatsapp')) {
-    ownerChatIds.set('whatsapp', config.channels.whatsapp.allowFrom[0] + '@s.whatsapp.net');
-  }
   if (config.channels?.telegram?.enabled && config.channels.telegram.allowFrom?.[0] && !ownerChatIds.has('telegram')) {
     ownerChatIds.set('telegram', config.channels.telegram.allowFrom[0]);
   }
@@ -994,7 +867,6 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
   }
 
   // queued messages for sessions with active runs
-  const pendingMessages = new Map<string, InboundMessage[]>();
   // accumulated tool log per active run
   const toolLogs = new Map<string, { completed: ToolEntry[]; current: { name: string; inputJson: string; detail: string } | null; lastEditAt: number }>();
   // active RunHandles for message injection into running agent sessions
@@ -1019,28 +891,13 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
   const runModels = new Map<string, string>();
   // per-chat fast mode, desktop chats only, in memory so a restart turns it off (it bills 2x to usage credits)
   const fastModes = new Map<string, boolean>();
+  // a run that started but whose handle isn't ready: messages wait for it instead of queueing behind the whole run
+  const runReady = new Map<string, { promise: Promise<boolean>; resolve: (ok: boolean) => void }>();
+  // effort picked per session from telegram, applied live and on the next start
+  const effortBySession = new Map<string, string>();
+  // tools approved for the rest of a session from an approval card
+  const sessionAllowedTools = new Map<string, Set<string>>();
   let claudeModelCatalog: { at: number; data: unknown } | null = null;
-  type RunReplyRef = {
-    sessionId: string;
-    source: string;
-    sentAt: number;
-    messagePreview: string;
-  };
-  type ChannelQuestionRef = {
-    sessionId?: string;
-    sessionKey?: string;
-    source?: string;
-    channel: string;
-    chatId: string;
-    chatType: string;
-    question: string;
-    createdAt: number;
-  };
-  const runReplyRefs = new Map<string, RunReplyRef>();
-  const MAX_RUN_REPLY_REFS = 2000;
-  const channelQuestionRefs = new Map<string, ChannelQuestionRef>();
-  const MAX_CHANNEL_QUESTION_REFS = 2000;
-  const QUESTION_LINK_WINDOW_MS = 45 * 60 * 1000;
   const activeTaskRuns = new Map<string, { sessionKey: string; startedAt: number }>();
   const taskRunBySession = new Map<string, string>();
   const runEventPruneTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -1081,13 +938,6 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
   }
 
   // per-session channel context so the stream loop can manage status messages
-  type ChannelRunContext = {
-    channel: string;
-    chatId: string;
-    statusMsgId?: string;
-    typingInterval?: ReturnType<typeof setInterval>;
-  };
-  const channelRunContexts = new Map<string, ChannelRunContext>();
 
   // background runs state
   type BackgroundRun = {
@@ -1096,9 +946,6 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
     result?: string; error?: string;
   };
   const backgroundRuns = new Map<string, BackgroundRun>();
-
-  // guard against overlapping WhatsApp login attempts
-  let whatsappLoginInProgress = false;
 
   // pending OAuth re-auth: when a 401 hits mid-run, we send the OAuth URL to the
   // user's channel and wait for them to paste the code back
@@ -1113,18 +960,6 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
     messageMetadata?: import('../session/manager.js').MessageMetadata;
   };
   const pendingReauths = new Map<string, PendingReauth>(); // keyed by chatId
-
-  function runRefKey(channel: string, chatId: string, messageId: string): string {
-    return `${channel}:${chatId}:${messageId}`;
-  }
-
-  function clampPreview(text: string, max = 500): string {
-    return text.replace(/\s+/g, ' ').trim().slice(0, max);
-  }
-
-  function isMarkedRunSource(source: string): boolean {
-    return source === `calendar/${AUTONOMOUS_SCHEDULE_ID}` || source.startsWith('plans/') || source.startsWith('tasks/');
-  }
 
   function extractTaskIdFromSource(source: string): string | null {
     const m = source.match(/^tasks\/([^/]+)$/);
@@ -1222,204 +1057,6 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
     markTaskRunStarted(taskId, sessionKey);
   }
 
-  function extractRunSessionId(text?: string): string | undefined {
-    if (!text) return undefined;
-    return text.match(/\brun_session_id:\s*([A-Za-z0-9._:-]+)/i)?.[1]
-      || text.match(/\bpulse_session_id:\s*([A-Za-z0-9._:-]+)/i)?.[1];
-  }
-
-  function ensureSessionKeyForSessionId(sessionId: string): string | undefined {
-    const existing = sessionRegistry.list().find(s => s.sessionId === sessionId);
-    if (existing) return existing.key;
-
-    const meta = fileSessionManager.getMetadata(sessionId);
-    if (!meta?.channel || !meta?.chatId) return undefined;
-
-    const chatType = meta.chatType || 'dm';
-    const key = sessionRegistry.makeKey({
-      channel: meta.channel,
-      chatType,
-      chatId: meta.chatId,
-    });
-
-    sessionRegistry.getOrCreate({
-      channel: meta.channel,
-      chatType,
-      chatId: meta.chatId,
-      sessionId,
-    });
-    if (meta.sdkSessionId) sessionRegistry.setSdkSessionId(key, meta.sdkSessionId);
-    return key;
-  }
-
-  function appendRunSessionMarker(
-    text: string,
-    source: string,
-    sessionKey: string,
-    channel?: string,
-  ): string {
-    if (!text.trim()) return text;
-    if (!isMarkedRunSource(source)) return text;
-    if (channel && channel !== 'telegram' && channel !== 'whatsapp') return text;
-    const sessionId = sessionRegistry.get(sessionKey)?.sessionId;
-    if (!sessionId) return text;
-    let out = text;
-    if (!/run_session_id:\s+/i.test(out)) {
-      out = `${out}\n\nrun_session_id: ${sessionId}`;
-    }
-    // Backward-compat for existing pulse parsing.
-    if (source === `calendar/${AUTONOMOUS_SCHEDULE_ID}` && !/pulse_session_id:\s+/i.test(out)) {
-      out = `${out}\npulse_session_id: ${sessionId}`;
-    }
-    return out;
-  }
-
-  function registerRunReplyRef(
-    source: string,
-    sessionKey: string,
-    channel: string,
-    chatId: string,
-    messageId: string,
-    messageText: string,
-  ): void {
-    if (!isMarkedRunSource(source)) return;
-    const sessionId = sessionRegistry.get(sessionKey)?.sessionId;
-    if (!sessionId) return;
-
-    const key = runRefKey(channel, chatId, messageId);
-    runReplyRefs.set(key, {
-      sessionId,
-      source,
-      sentAt: Date.now(),
-      messagePreview: clampPreview(messageText),
-    });
-
-    if (runReplyRefs.size <= MAX_RUN_REPLY_REFS) return;
-    let oldestKey: string | null = null;
-    let oldestTs = Number.POSITIVE_INFINITY;
-    for (const [k, v] of runReplyRefs) {
-      if (v.sentAt < oldestTs) {
-        oldestTs = v.sentAt;
-        oldestKey = k;
-      }
-    }
-    if (oldestKey) runReplyRefs.delete(oldestKey);
-  }
-
-  function registerChannelQuestionRef(requestId: string, ref: ChannelQuestionRef): void {
-    channelQuestionRefs.set(requestId, ref);
-    if (channelQuestionRefs.size <= MAX_CHANNEL_QUESTION_REFS) return;
-
-    let oldestKey: string | null = null;
-    let oldestTs = Number.POSITIVE_INFINITY;
-    for (const [k, v] of channelQuestionRefs) {
-      if (v.createdAt < oldestTs) {
-        oldestTs = v.createdAt;
-        oldestKey = k;
-      }
-    }
-    if (oldestKey) channelQuestionRefs.delete(oldestKey);
-  }
-
-  function findRecentQuestionRef(msg: InboundMessage): ChannelQuestionRef | null {
-    const now = Date.now();
-    let best: ChannelQuestionRef | null = null;
-    for (const ref of channelQuestionRefs.values()) {
-      if (ref.channel !== msg.channel || ref.chatId !== msg.chatId) continue;
-      if (now - ref.createdAt > QUESTION_LINK_WINDOW_MS) continue;
-      if (ref.source && !isMarkedRunSource(ref.source)) continue;
-      if (!best || ref.createdAt > best.createdAt) best = ref;
-    }
-    return best;
-  }
-
-  function resolveLinkedRunSession(msg: InboundMessage): { sessionId: string; sessionKey: string; source?: string; context: string } | null {
-    const inlineSessionId = extractRunSessionId(msg.body) || extractRunSessionId(msg.replyToBody);
-    if (inlineSessionId) {
-      const sessionKey = ensureSessionKeyForSessionId(inlineSessionId);
-      if (!sessionKey) return null;
-      const source = activeRunSources.get(sessionKey);
-      return {
-        sessionId: inlineSessionId,
-        sessionKey,
-        source,
-        context: [
-          'User referenced a prior marked run.',
-          `Run session_id: ${inlineSessionId}`,
-          ...(source ? [`Run source: ${source}`] : []),
-          'Continue this conversation in the same session.',
-        ].join('\n'),
-      };
-    }
-
-    if (msg.replyToId) {
-      const ref = runReplyRefs.get(runRefKey(msg.channel, msg.chatId, msg.replyToId));
-      if (ref) {
-        const sessionKey = ensureSessionKeyForSessionId(ref.sessionId);
-        if (sessionKey) {
-          return {
-            sessionId: ref.sessionId,
-            sessionKey,
-            source: ref.source,
-            context: [
-              'User replied to a prior marked run message.',
-              `Run source: ${ref.source}`,
-              `Run session_id: ${ref.sessionId}`,
-              `Sent at: ${new Date(ref.sentAt).toISOString()}`,
-              `Run message preview: ${ref.messagePreview || '(no preview)'}`,
-              'Continue this conversation in the same session.',
-            ].join('\n'),
-          };
-        }
-      }
-    }
-
-    const recentQuestion = findRecentQuestionRef(msg);
-    if (recentQuestion) {
-      const sessionKey = (recentQuestion.sessionKey && sessionRegistry.get(recentQuestion.sessionKey))
-        ? recentQuestion.sessionKey
-        : (recentQuestion.sessionId ? ensureSessionKeyForSessionId(recentQuestion.sessionId) : undefined);
-      if (sessionKey) {
-        const sessionId = recentQuestion.sessionId || sessionRegistry.get(sessionKey)?.sessionId;
-        if (sessionId) {
-          return {
-            sessionId,
-            sessionKey,
-            source: recentQuestion.source,
-            context: [
-              'User sent a follow-up after a recent AskUserQuestion from a marked run.',
-              `Run source: ${recentQuestion.source || '(unknown)'}`,
-              `Run session_id: ${sessionId}`,
-              `Original question: ${recentQuestion.question}`,
-              `Question sent at: ${new Date(recentQuestion.createdAt).toISOString()}`,
-              'Continue this conversation in the same session.',
-            ].join('\n'),
-          };
-        }
-      }
-    }
-
-    return null;
-  }
-
-  function buildIncomingChannelPrompt(msg: InboundMessage, bodyText: string, replyContext?: string): string {
-    const safeSender = (msg.senderName || msg.senderId).replace(/[<>"'&\n\r]/g, '_').slice(0, 50);
-    const safeBody = bodyText.replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    const mediaAttr = msg.mediaType ? ` media_type="${msg.mediaType}" media_path="${msg.mediaPath || ''}"` : '';
-
-    return [
-      `<incoming_message channel="${msg.channel}" sender="${safeSender}" chat="${msg.chatId}"${mediaAttr}>`,
-      safeBody || (msg.mediaPath ? `[Attached: ${msg.mediaType || 'file'} at ${msg.mediaPath}]` : ''),
-      `</incoming_message>`,
-      ...(replyContext ? [
-        '',
-        '<run_reply_context>',
-        replyContext.replace(/</g, '&lt;').replace(/>/g, '&gt;'),
-        '</run_reply_context>',
-      ] : []),
-    ].join('\n');
-  }
-
   // broadcast session.update so sidebar can show new/updated sessions + running state
   function broadcastSessionUpdate(sessionKey: string) {
     const reg = sessionRegistry.get(sessionKey);
@@ -1438,33 +1075,6 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
         updatedAt: new Date().toISOString(),
       },
     });
-  }
-
-  // set up channel status message + typing for a session key
-  function setupChannelStatus(sessionKey: string, channel: string, chatId: string) {
-    const handler = getChannelHandler(channel);
-    if (!handler) return;
-
-    const ctx: ChannelRunContext = { channel, chatId };
-    channelRunContexts.set(sessionKey, ctx);
-
-    (async () => {
-      try {
-        if (handler.typing) handler.typing(chatId).catch(() => {});
-        const sent = await handler.send(chatId, 'thinking...');
-        // check if ctx was already cleaned up while we were awaiting
-        if (!channelRunContexts.has(sessionKey)) return;
-        ctx.statusMsgId = sent.id;
-        statusMessages.set(sessionKey, { channel, chatId, messageId: sent.id });
-      } catch {}
-      // bail if cleaned up during await
-      if (!channelRunContexts.has(sessionKey)) return;
-      if (handler.typing) {
-        ctx.typingInterval = setInterval(() => {
-          handler.typing!(chatId).catch(() => {});
-        }, 4500);
-      }
-    })();
   }
 
   function isAuthError(err: unknown): boolean {
@@ -1533,365 +1143,45 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
     return true;
   }
 
-  function clearTypingInterval(ctx: ChannelRunContext) {
-    if (ctx.typingInterval) {
-      clearInterval(ctx.typingInterval);
-      ctx.typingInterval = undefined;
+  // a pasted oauth code (or /done, /cancel) answers a pending re-auth for that chat
+  async function handleReauthReply(chatId: string, text: string): Promise<boolean> {
+    const pendingReauth = pendingReauths.get(chatId);
+    if (!pendingReauth) return false;
+    const code = (text || '').trim();
+    const lower = code.toLowerCase();
+    const handler = getChannelHandler(pendingReauth.channel);
+    const retry = async () => {
+      await sendToSession({ sessionKey: pendingReauth.sessionKey, prompt: pendingReauth.messageMetadata?.body || pendingReauth.prompt, source: pendingReauth.source, channel: pendingReauth.channel, chatId });
+    };
+    if (lower === '/cancel') {
+      pendingReauths.delete(chatId);
+      if (handler) await handler.send(chatId, 'Re-auth cancelled.');
+      return true;
     }
+    const isCodexDone = pendingReauth.provider === 'codex' && lower === '/done';
+    if (!isCodexDone && !(pendingReauth.provider !== 'codex' && code && looksLikeOAuthCode(code))) return false;
+    try {
+      const provider = await getProviderByName(pendingReauth.provider);
+      if (!provider.completeOAuthLogin) throw new Error('provider missing completeOAuthLogin');
+      const status = await provider.completeOAuthLogin(isCodexDone ? pendingReauth.loginId! : code);
+      if (!status.authenticated) {
+        if (handler) await handler.send(chatId, isCodexDone ? `re-auth failed: ${status.error || 'unknown'}. finish the browser flow and send /done again, or send /cancel to skip.` : `re-auth failed: ${status.error || 'unknown'}. paste the code again or send /cancel to skip.`);
+        return true;
+      }
+      pendingReauths.delete(chatId);
+      broadcast({ event: 'provider.auth_complete', data: { provider: pendingReauth.provider, status } });
+      if (handler) await handler.send(chatId, 'authenticated, retrying your message...');
+      await retry();
+    } catch (err) {
+      console.error('[gateway] re-auth completion failed:', err);
+      if (handler) await handler.send(chatId, `re-auth failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return true;
   }
 
-  // process a channel message (or batched messages) through the agent
-  async function processChannelMessage(
-    msg: InboundMessage,
-    batchedBodies?: string[],
-    runReplyContext?: string,
-    opts?: { sessionKey?: string; source?: string; preserveSessionMetadata?: boolean },
-  ) {
-    ownerChatIds.set(msg.channel, msg.chatId);
-    persistOwnerChatIds();
-
-    // intercept OAuth re-auth code if we're waiting for one
-    const pendingReauth = pendingReauths.get(msg.chatId);
-    if (pendingReauth) {
-      const code = (msg.body || '').trim();
-      const lowerCode = code.toLowerCase();
-      const handler = getChannelHandler(msg.channel);
-      if (lowerCode === '/cancel') {
-        pendingReauths.delete(msg.chatId);
-        if (handler) await handler.send(msg.chatId, 'Re-auth cancelled.');
-        return;
-      }
-      if (pendingReauth.provider === 'codex' && lowerCode === '/done') {
-        try {
-          const provider = await getProviderByName(pendingReauth.provider);
-          if (!provider.completeOAuthLogin || !pendingReauth.loginId) throw new Error('provider missing completeOAuthLogin');
-          const status = await provider.completeOAuthLogin(pendingReauth.loginId);
-          if (!status.authenticated) {
-            if (handler) await handler.send(msg.chatId, `re-auth failed: ${status.error || 'unknown'}. finish the browser flow and send /done again, or send /cancel to skip.`);
-            return;
-          }
-          pendingReauths.delete(msg.chatId);
-          broadcast({ event: 'provider.auth_complete', data: { provider: pendingReauth.provider, status } });
-          if (handler) await handler.send(msg.chatId, 'authenticated, retrying your message...');
-          await processChannelMessage({
-            ...msg,
-            body: pendingReauth.messageMetadata?.body || pendingReauth.prompt,
-            channel: pendingReauth.channel,
-            chatId: pendingReauth.chatId,
-          });
-        } catch (err) {
-          console.error('[gateway] re-auth completion failed:', err);
-          if (handler) await handler.send(msg.chatId, `re-auth failed: ${err instanceof Error ? err.message : String(err)}`);
-        }
-        return;
-      }
-      // if it doesn't look like an OAuth code, treat as a normal message
-      // (user might be chatting while re-auth is pending)
-      if (pendingReauth.provider !== 'codex' && code && looksLikeOAuthCode(code)) {
-        try {
-          const provider = await getProviderByName(pendingReauth.provider);
-          if (!provider.completeOAuthLogin) throw new Error('provider missing completeOAuthLogin');
-          const status = await provider.completeOAuthLogin(code);
-          if (!status.authenticated) {
-            // keep pendingReauth so user can retry
-            if (handler) await handler.send(msg.chatId, `re-auth failed: ${status.error || 'unknown'}. paste the code again or send /cancel to skip.`);
-            return;
-          }
-          pendingReauths.delete(msg.chatId);
-          broadcast({ event: 'provider.auth_complete', data: { provider: pendingReauth.provider, status } });
-          if (handler) await handler.send(msg.chatId, 'authenticated, retrying your message...');
-          await processChannelMessage({
-            ...msg,
-            body: pendingReauth.messageMetadata?.body || pendingReauth.prompt,
-            channel: pendingReauth.channel,
-            chatId: pendingReauth.chatId,
-          });
-        } catch (err) {
-          console.error('[gateway] re-auth completion failed:', err);
-          if (handler) await handler.send(msg.chatId, `re-auth failed: ${err instanceof Error ? err.message : String(err)}`);
-        }
-        return;
-      }
-      // otherwise fall through to normal message processing
-    }
-    let session = opts?.sessionKey ? sessionRegistry.get(opts.sessionKey) : undefined;
-    if (!session) {
-      session = sessionRegistry.getOrCreate({
-        channel: msg.channel,
-        chatType: msg.chatType,
-        chatId: msg.chatId,
-      });
-    }
-
-    if (!opts?.preserveSessionMetadata) {
-      // update metadata index
-      fileSessionManager.setMetadata(session.sessionId, {
-        channel: msg.channel,
-        chatId: msg.chatId,
-        chatType: msg.chatType,
-        senderName: msg.senderName,
-      });
-    }
-
-    // send status message to channel + start typing indicator (stored in channelRunContexts)
-    setupChannelStatus(session.key, msg.channel, msg.chatId);
-
-    // init tool log for this run
-    toolLogs.set(session.key, { completed: [], current: null, lastEditAt: 0 });
-
-    const body = batchedBodies
-      ? `Multiple messages:\n${batchedBodies.map((b, i) => `${i + 1}. ${b}`).join('\n')}`
-      : msg.body;
-
-    const replyContext = runReplyContext || resolveLinkedRunSession(msg)?.context;
-    const channelPrompt = buildIncomingChannelPrompt(msg, body, replyContext);
-
-    // handleAgentRun may never return for persistent sessions (Claude async generator).
-    // Per-turn result handling is done inside the stream loop via channelRunContexts.
-    // For non-persistent providers (Codex), this returns normally and cleanup below runs as safety net.
-    const source = opts?.source || `${msg.channel}/${msg.chatId}`;
-    const result = await handleAgentRun({
-      prompt: channelPrompt,
-      sessionKey: session.key,
-      source,
-      channel: msg.channel,
-      extraContext: replyContext,
-      messageMetadata: {
-        channel: msg.channel,
-        chatId: msg.chatId,
-        chatType: msg.chatType,
-        senderName: msg.senderName,
-        body: body,
-        replyToId: msg.replyToId,
-        mediaType: msg.mediaType,
-        mediaPath: msg.mediaPath,
-      },
-    });
-
-    // safety net cleanup for non-persistent providers (stream loop already handles this for persistent)
-    const ctx = channelRunContexts.get(session.key);
-    if (ctx) {
-      clearTypingInterval(ctx);
-      channelRunContexts.delete(session.key);
-    }
-    toolLogs.delete(session.key);
-    statusMessages.delete(session.key);
-
-    // process any queued messages (only relevant for non-persistent providers)
-    const queued = pendingMessages.get(session.key);
-    if (queued && queued.length > 0) {
-      const bodies = queued.map(m => m.body);
-      pendingMessages.delete(session.key);
-      const lastMsg = queued[queued.length - 1];
-      await processChannelMessage(lastMsg, bodies, undefined, {
-        sessionKey: session.key,
-        source,
-        preserveSessionMetadata: opts?.preserveSessionMetadata,
-      });
-    }
-  }
-
-  // channel manager handles incoming messages from whatsapp/telegram
   const channelManager = new ChannelManager({
     config,
-    onMessage: async (msg: InboundMessage) => {
-      broadcast({ event: 'channel.message', data: msg });
-      const linkedRun = resolveLinkedRunSession(msg);
-      const runReplyContext = linkedRun?.context;
-      const runSource = linkedRun?.source || `${msg.channel}/${msg.chatId}`;
-
-      if (msg.channel === 'desktop') {
-        // desktop handled via chat.send RPC, not here
-        return;
-      }
-
-      let session = linkedRun ? sessionRegistry.get(linkedRun.sessionKey) : undefined;
-      if (!session) {
-        session = sessionRegistry.getOrCreate({
-          channel: msg.channel,
-          chatType: msg.chatType,
-          chatId: msg.chatId,
-        });
-      }
-
-      // idle timeout: reset session if too long since last message
-      const gap = Date.now() - session.lastMessageAt;
-      if (!linkedRun && session.messageCount > 0 && gap > IDLE_TIMEOUT_MS) {
-        console.log(`[gateway] idle timeout for ${session.key} (${Math.floor(gap / 3600000)}h), starting new session`);
-        fileSessionManager.setMetadata(session.sessionId, { sdkSessionId: undefined });
-        sessionRegistry.remove(session.key);
-        session = sessionRegistry.getOrCreate({
-          channel: msg.channel,
-          chatType: msg.chatType,
-          chatId: msg.chatId,
-        });
-      }
-
-      sessionRegistry.incrementMessages(session.key);
-      broadcastSessionUpdate(session.key);
-
-      // try injection into active persistent session (even if idle between turns)
-      const handle = runHandles.get(session.key);
-      console.log(`[onMessage] key=${session.key} activeRun=${session.activeRun} handleExists=${!!handle} handleActive=${handle?.active} runQueueHas=${runQueues.has(session.key)}`);
-      const channelPrompt = handle?.active ? buildIncomingChannelPrompt(msg, msg.body, runReplyContext) : '';
-      const channelQueueId = handle?.active ? handle.inject(channelPrompt) : false;
-      if (channelQueueId) {
-        console.log(`[onMessage] INJECTING into ${session.key}`);
-        const userRecord = {
-          type: 'user' as const,
-          timestamp: new Date().toISOString(),
-          content: { type: 'user', message: { role: 'user', content: [{ type: 'text', text: channelPrompt }] } },
-          metadata: { channel: msg.channel, chatId: msg.chatId, body: msg.body, senderName: msg.senderName },
-        };
-        // mid-turn it waits for the next turn, so it is recorded when that turn starts
-        if (session.activeRun) {
-          const waiting = queuedUserMessages.get(session.key) || [];
-          waiting.push({ id: channelQueueId, sessionId: session.sessionId, content: userRecord.content.message.content, metadata: userRecord.metadata });
-          queuedUserMessages.set(session.key, waiting);
-        } else {
-          fileSessionManager.append(session.sessionId, userRecord);
-        }
-        broadcast({ event: 'agent.user_message', data: {
-          source: runSource, sessionKey: session.key,
-          prompt: msg.body, injected: true, timestamp: Date.now(),
-          ...(session.activeRun ? { queuedId: channelQueueId } : {}),
-        }});
-        // re-activate if idle between turns
-        if (!session.activeRun) {
-          sessionRegistry.setActiveRun(session.key, true);
-          broadcast({ event: 'status.update', data: { activeRun: true, source: runSource, sessionKey: session.key } });
-        }
-        // ensure channel context exists for status message creation in stream loop
-        if (!channelRunContexts.has(session.key)) {
-          channelRunContexts.set(session.key, { channel: msg.channel, chatId: msg.chatId });
-        }
-        const h = getChannelHandler(msg.channel);
-        if (h?.typing) h.typing(msg.chatId).catch(() => {});
-        toolLogs.set(session.key, { completed: [], current: null, lastEditAt: 0 });
-        return;
-      }
-
-      // agent running but no injectable handle — queue
-      console.log(`[onMessage] handle not active, checking activeRun=${session.activeRun}`);
-      if (session.activeRun) {
-        const queue = pendingMessages.get(session.key) || [];
-        queue.push(msg);
-        pendingMessages.set(session.key, queue);
-
-        const handler = getChannelHandler(msg.channel);
-        if (handler) {
-          try { await handler.send(msg.chatId, 'got it, I\'ll get to this after I\'m done'); } catch {}
-        }
-        return;
-      }
-
-      console.log(`[onMessage] falling through to processChannelMessage for ${session.key}`);
-      if (linkedRun) {
-        await processChannelMessage(msg, undefined, runReplyContext, {
-          sessionKey: session.key,
-          source: runSource,
-          preserveSessionMetadata: true,
-        });
-      } else {
-        await processChannelMessage(msg, undefined, runReplyContext);
-      }
-    },
-    onCommand: async (channel, cmd, chatId) => {
-      const chatType = 'dm';
-      const key = sessionRegistry.makeKey({ channel, chatType, chatId });
-
-      if (cmd === 'new') {
-        const old = sessionRegistry.get(key);
-        if (old) fileSessionManager.setMetadata(old.sessionId, { sdkSessionId: undefined });
-        sessionRegistry.remove(key);
-        return `session reset. ${old ? `old: ${old.messageCount} messages.` : ''} new session started.`;
-      }
-
-      if (cmd === 'status') {
-        const session = sessionRegistry.get(key);
-        if (!session) return 'no active session for this chat.';
-        const age = Date.now() - session.lastMessageAt;
-        const ageMin = Math.floor(age / 60000);
-        return [
-          `session: ${session.sessionId.slice(0, 30)}`,
-          `messages: ${session.messageCount}`,
-          `last activity: ${ageMin}m ago`,
-          `active: ${session.activeRun ? 'yes' : 'no'}`,
-        ].join('\n');
-      }
-    },
-    onApprovalResponse: (requestId, approved, reason) => {
-      const pending = pendingApprovals.get(requestId);
-      if (!pending) return;
-      pendingApprovals.delete(requestId);
-      if (pending.timeout) clearTimeout(pending.timeout);
-      pending.resolve({ approved, reason });
-    },
-    onQuestionResponse: async (requestId, selectedIndex, label) => {
-      console.log(`[canUseTool] question response: requestId=${requestId} index=${selectedIndex} label=${label}`);
-      const pending = pendingChannelQuestions.get(requestId);
-      if (pending) {
-        pendingChannelQuestions.delete(requestId);
-        channelQuestionRefs.delete(requestId);
-        pending.resolve({ label, timedOut: false });
-        return;
-      }
-
-      const ref = channelQuestionRefs.get(requestId);
-      if (!ref) {
-        console.log(`[canUseTool] no pending question for ${requestId} (map size: ${pendingChannelQuestions.size})`);
-        return;
-      }
-      channelQuestionRefs.delete(requestId);
-
-      const linkedSessionKey = (ref.sessionKey && sessionRegistry.get(ref.sessionKey))
-        ? ref.sessionKey
-        : (ref.sessionId ? ensureSessionKeyForSessionId(ref.sessionId) : undefined);
-      updateQuestionState(requestId, 'answered', linkedSessionKey);
-      const source = ref.source
-        || (linkedSessionKey ? activeRunSources.get(linkedSessionKey) : undefined)
-        || `${ref.channel}/${ref.chatId}`;
-
-      const lateInbound: InboundMessage = {
-        id: `late-q-${requestId}-${Date.now().toString(36)}`,
-        channel: ref.channel,
-        accountId: '',
-        chatId: ref.chatId,
-        chatType: ref.chatType === 'group' ? 'group' : 'dm',
-        senderId: ref.chatId,
-        senderName: 'Owner',
-        body: label,
-        timestamp: Date.now(),
-        raw: {
-          type: 'late_question_response',
-          requestId,
-          selectedIndex,
-          label,
-          question: ref.question,
-        },
-      };
-      const replyContext = [
-        'User answered a previous AskUserQuestion after the original wait window.',
-        `Request ID: ${requestId}`,
-        `Original question: ${ref.question}`,
-        `Selected option: ${label}`,
-        'Continue in the same run session.',
-      ].join('\n');
-
-      try {
-        if (linkedSessionKey) {
-          await processChannelMessage(lateInbound, undefined, replyContext, {
-            sessionKey: linkedSessionKey,
-            source,
-            preserveSessionMetadata: true,
-          });
-        } else {
-          await processChannelMessage(lateInbound, undefined, replyContext);
-        }
-      } catch (err) {
-        console.error('[canUseTool] failed to route late question response:', err);
-      }
-    },
+    telegram: () => telegramSurface,
     onStatus: (status) => {
       broadcast({ event: 'channel.status', data: status });
     },
@@ -1942,9 +1232,7 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
       },
       runItem: async (item, _cfg, ctx) => {
         const connectedOwners = ctx.connectedChannels || [];
-        const preferredOwner = connectedOwners.find(c => c.channel === 'telegram')
-          || connectedOwners.find(c => c.channel === 'whatsapp')
-          || connectedOwners[0];
+        const preferredOwner = connectedOwners.find(c => c.channel === 'telegram') || connectedOwners[0];
 
         const useOwnerChannel = item.session !== 'isolated' && !!preferredOwner;
         const runChannel = useOwnerChannel ? preferredOwner!.channel : undefined;
@@ -2103,11 +1391,7 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
     }
   }
 
-  // pending AskUserQuestion requests waiting for channel responses (telegram inline keyboard / whatsapp text reply)
-  const pendingChannelQuestions = new Map<string, {
-    resolve: (payload: { label: string; timedOut: boolean }) => void;
-    options: { label: string }[];
-  }>();
+  // pending AskUserQuestion requests
 
   // pending tool approval requests waiting for user decision
   const pendingApprovals = new Map<string, {
@@ -2115,6 +1399,7 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
     toolName: string;
     input: Record<string, unknown>;
     timeout: NodeJS.Timeout | null;
+    sessionKey?: string;
   }>();
 
   async function waitForApproval(requestId: string, toolName: string, input: Record<string, unknown>, timeoutMs?: number, sessionKey?: string, signal?: AbortSignal): Promise<{ approved: boolean; reason?: string; modifiedInput?: Record<string, unknown> }> {
@@ -2131,7 +1416,7 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
         resolve({ approved: false, reason: 'approval timeout' });
       }, timeoutMs) : null;
 
-      pendingApprovals.set(requestId, { resolve, toolName, input, timeout: timer });
+      pendingApprovals.set(requestId, { resolve, toolName, input, timeout: timer, sessionKey });
 
       // 0.3.220: SDK aborts the permission request (interrupt/turn end) — clean up so the card doesn't go stale
       if (signal) {
@@ -2243,14 +1528,13 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
 
   function getChannelToolPolicy(channel?: string): ToolPolicyConfig | undefined {
     if (!channel || channel === 'desktop') return undefined;
-    if (channel === 'whatsapp') return config.channels?.whatsapp?.tools;
     if (channel === 'telegram') return config.channels?.telegram?.tools;
     return undefined;
   }
 
   function getChannelPathOverride(channel?: string): { allowedPaths?: string[]; deniedPaths?: string[] } | undefined {
     if (!channel || channel === 'desktop') return undefined;
-    const ch = channel === 'whatsapp' ? config.channels?.whatsapp : channel === 'telegram' ? config.channels?.telegram : undefined;
+    const ch = channel === 'telegram' ? config.channels?.telegram : undefined;
     if (!ch) return undefined;
     if (!ch.allowedPaths?.length && !ch.deniedPaths?.length) return undefined;
     return { allowedPaths: ch.allowedPaths, deniedPaths: ch.deniedPaths };
@@ -2309,74 +1593,9 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
         return { behavior: 'allow' as const, updatedInput: input };
       }
 
-      // channel (telegram/whatsapp): send question and wait for response
-      if ((runChannel === 'telegram' || runChannel === 'whatsapp') && runChatId) {
-        console.log(`[canUseTool] AskUserQuestion on ${runChannel}, chatId=${runChatId}, ${(questions as any[]).length} question(s)`);
-        const answers: Record<string, string> = {};
-        const runSource = runSessionKey ? activeRunSources.get(runSessionKey) : undefined;
-        const runSession = runSessionKey ? sessionRegistry.get(runSessionKey) : undefined;
-        for (let qi = 0; qi < (questions as any[]).length; qi++) {
-          const q = (questions as any[])[qi];
-          const questionText: string = q.question || `Question ${qi + 1}`;
-          const routedQuestionText = (runSource && runSessionKey)
-            ? appendRunSessionMarker(questionText, runSource, runSessionKey, runChannel)
-            : questionText;
-          const opts = (q.options || []) as { label: string; description?: string }[];
-          if (!opts.length) continue;
-
-          const requestId = randomUUID();
-          try {
-            await channelManager.sendQuestion({
-              requestId,
-              chatId: runChatId,
-              question: routedQuestionText,
-              options: opts,
-            }, runChannel);
-            registerChannelQuestionRef(requestId, {
-              sessionId: runSession?.sessionId,
-              sessionKey: runSessionKey,
-              source: runSource,
-              channel: runChannel,
-              chatId: runChatId,
-              chatType: runSession?.chatType || 'dm',
-              question: questionText,
-              createdAt: Date.now(),
-            });
-            console.log(`[canUseTool] sent question to ${runChannel}: ${requestId}`);
-            updateQuestionState(requestId, 'pending', runSessionKey);
-          } catch (err) {
-            console.error(`[canUseTool] failed to send question:`, err);
-            updateQuestionState(requestId, 'cancelled', runSessionKey);
-            return { behavior: 'deny' as const, message: `Could not deliver the question to ${runChannel}: ${err instanceof Error ? err.message : String(err)}. The user has not answered anything; do not pick an option yourself. Ask in a plain message instead.` };
-          }
-
-          const { label, timedOut } = await new Promise<{ label: string; timedOut: boolean }>((resolve) => {
-            pendingChannelQuestions.set(requestId, { resolve, options: opts });
-            setTimeout(() => {
-              if (pendingChannelQuestions.has(requestId)) {
-                pendingChannelQuestions.delete(requestId);
-                resolve({ label: '', timedOut: true });
-              }
-            }, 120000);
-          });
-          if (timedOut) {
-            // never hand the model a default: a late tap on the keyboard arrives as a new message
-            updateQuestionState(requestId, 'timeout', runSessionKey);
-            return { behavior: 'deny' as const, message: 'No answer within 2 minutes. The user did not choose anything: do not assume an option or proceed on a default. Say what you were waiting on and end the turn; their answer will arrive as a new message.' };
-          }
-          updateQuestionState(requestId, 'answered', runSessionKey);
-          // SDK expects question text as key
-          answers[questionText] = label;
-        }
-        return {
-          behavior: 'allow' as const,
-          updatedInput: { questions, answers },
-        };
-      }
-
-      // desktop: broadcast and wait
+      // one question path for every session: the desktop and telegram both render it, first answer wins
       const authCount = Array.from(clients.values()).filter(c => c.authenticated).length;
-      if (authCount === 0) {
+      if (authCount === 0 && !telegramSurface?.status().connected) {
         return {
           behavior: 'deny' as const,
           message: 'No UI client connected to answer questions. Proceed with your best judgment.',
@@ -2421,14 +1640,6 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
     }
 
     const cleanName = cleanToolName(toolName);
-    if (cleanName === 'message' && runSessionKey) {
-      const runSource = activeRunSources.get(runSessionKey);
-      const targetChannel = typeof input.channel === 'string' ? input.channel : runChannel;
-      if (runSource && typeof input.message === 'string') {
-        input.message = appendRunSessionMarker(input.message, runSource, runSessionKey, targetChannel);
-      }
-    }
-
     // check tool allow/deny policy (channel-specific + global)
     const channelToolPolicy = getChannelToolPolicy(runChannel);
     const globalToolPolicy = config.security?.tools;
@@ -2473,7 +1684,6 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
         event: 'agent.tool_approval',
         data: { requestId, toolName: cleanName, input, tier: 'require-approval', sessionKey: runSessionKey, ...approvalMeta(sdkCtx), timestamp: Date.now() },
       });
-      channelManager.sendApprovalRequest({ requestId, toolName: cleanName, input, chatId: runChatId }, runChannel).catch(() => {});
       const decision = await waitForApproval(requestId, cleanName, input, undefined, runSessionKey, sdkCtx?.signal);
       if (decision.approved) {
         return { behavior: 'allow' as const, updatedInput: decision.modifiedInput || input };
@@ -2490,13 +1700,16 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
       return { behavior: 'allow' as const, updatedInput: input };
     }
 
+    if (tier === 'require-approval' && runSessionKey && sessionAllowedTools.get(runSessionKey)?.has(cleanName)) {
+      return { behavior: 'allow' as const, updatedInput: input };
+    }
+
     if (tier === 'require-approval') {
       const requestId = randomUUID();
       broadcast({
         event: 'agent.tool_approval',
         data: { requestId, toolName: cleanName, input, tier, sessionKey: runSessionKey, ...approvalMeta(sdkCtx), timestamp: Date.now() },
       });
-      channelManager.sendApprovalRequest({ requestId, toolName: cleanName, input, chatId: runChatId }, runChannel).catch(() => {});
 
       const decision = await waitForApproval(requestId, cleanName, input, undefined, runSessionKey, sdkCtx?.signal);
 
@@ -2606,19 +1819,7 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
       if (channel) activeRunChannels.set(sessionKey, channel);
       activeRunSources.set(sessionKey, source);
       // init snapshot
-      sessionSnapshots.set(sessionKey, {
-        sessionKey, status: 'thinking', text: '',
-        currentTool: null, completedTools: [],
-        pendingApproval: null, pendingQuestion: null,
-        pendingQuestionStatus: null,
-        pendingQuestionUpdatedAt: null,
-        taskProgress: {},
-        activeWorktrees: [],
-        backgroundTasks: [],
-        capabilities: [],
-        pendingElicitation: null,
-        updatedAt: Date.now(),
-      });
+      sessionSnapshots.set(sessionKey, freshSnapshot(sessionKey));
       broadcastStatus(sessionKey, 'thinking');
       broadcast({ event: 'status.update', data: { activeRun: true, source, sessionKey } });
       broadcastSessionUpdate(sessionKey);
@@ -2627,6 +1828,8 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
 
       const abortController = new AbortController();
       activeAbortControllers.set(sessionKey, abortController);
+      let readyResolve!: (ok: boolean) => void;
+      runReady.set(sessionKey, { promise: new Promise<boolean>(r => { readyResolve = r; }), resolve: ok => readyResolve(ok) });
 
       // run the stream loop, returns result
       async function executeStream(resumeId: string | undefined): Promise<AgentResult> {
@@ -2646,6 +1849,8 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
             runConfig = { ...config, model: sessionMeta.model };
           }
         }
+        const effortPick = effortBySession.get(sessionKey);
+        if (effortPick) runConfig = { ...runConfig, reasoningEffort: effortPick as Config['reasoningEffort'] };
 
         const gen = streamAgent({
           prompt,
@@ -2663,10 +1868,22 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
           abortController,
           messageMetadata,
           // undefined off desktop: those runs have no toggle and follow the provider's own config
-          fastMode: sessionKey.startsWith('desktop:') ? fastModes.get(sessionKey) === true : undefined,
-          onRunReady: (handle) => { runHandles.set(sessionKey, handle); runModels.set(sessionKey, runConfig.model); },
+          fastMode: fastModes.has(sessionKey) ? fastModes.get(sessionKey) === true : (sessionKey.startsWith('desktop:') ? false : undefined),
+          onRunReady: (handle) => { runHandles.set(sessionKey, handle); runModels.set(sessionKey, runConfig.model); runReady.get(sessionKey)?.resolve(true); },
           lastPulseAt,
+          // scheduled runs reach the owner through the message tool; everyone else's answer is delivered for them
+          autoReply: !source.startsWith('calendar/'),
           hooks: {
+            // a message to the owner's telegram chat lands in this session's topic
+            PreToolUse: [{ matcher: 'mcp__dorabot-tools__message', hooks: [async (input: any) => {
+              const ti = input?.tool_input as Record<string, unknown> | undefined;
+              if (!ti || !telegramSurface || ti.channel !== 'telegram' || ti.threadId || ti.action !== 'send') return { continue: true };
+              const owner = ownerChatIds.get('telegram');
+              if (!owner || String(ti.target || ti.chatId || '') !== owner) return { continue: true };
+              const threadId = await telegramSurface.threadFor(sessionKey, source).catch(() => undefined);
+              if (!threadId) return { continue: true };
+              return { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, updatedInput: { ...ti, threadId } } };
+            }] }],
             PreCompact: [{ hooks: [async () => {
               broadcast({ event: 'agent.compacting', data: { sessionKey, timestamp: Date.now() } });
               return { continue: true };
@@ -2692,10 +1909,14 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
           if (meta.name === 'message') {
             const sentId = toolResultText.match(/Message sent\. ID:\s*([^\s]+)/)?.[1];
             const targetChannel = typeof meta.input.channel === 'string' ? meta.input.channel : channel;
-            const targetChatId = typeof meta.input.target === 'string' ? meta.input.target : undefined;
+            const targetChatId = typeof meta.input.target === 'string' ? meta.input.target : typeof meta.input.chatId === 'string' ? meta.input.chatId : undefined;
             const outboundText = typeof meta.input.message === 'string' ? meta.input.message : '';
             if (!sentId || !targetChannel || !targetChatId) return;
-            registerRunReplyRef(source, sessionKey, targetChannel, targetChatId, sentId, outboundText);
+            if (targetChannel === 'telegram' && telegramSurface) {
+              // replying to it reaches this session; a send to its own chat is its answer
+              telegramSurface.noteOutbound(targetChatId, Number(sentId), sessionKey);
+              if (channel === 'telegram' && targetChatId === ownerChatIds.get('telegram')) markDelivered(sessionKey);
+            }
             return;
           }
 
@@ -2945,6 +2166,12 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
               broadcast({ event: 'status.update', data: { activeRun: true, source, sessionKey } });
               broadcastSessionUpdate(sessionKey);
             }
+            // a turn that joined the live run starts with no snapshot (the last turn's result cleared it):
+            // without one no status or tool progress is broadcast for the whole turn
+            if (evtType === 'message_start' && !parentId && !sessionSnapshots.has(sessionKey)) {
+              sessionSnapshots.set(sessionKey, freshSnapshot(sessionKey));
+              broadcastStatus(sessionKey, 'thinking');
+            }
 
             // debug: log stream events
             if (evtType === 'content_block_start' || evtType === 'message_start') {
@@ -2996,41 +2223,11 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
                   broadcastStatus(sessionKey, 'tool_use', toolName);
                 }
 
-                // new turn on channel — create fresh status message if none exists
-                const ctx = channelRunContexts.get(sessionKey);
-                if (ctx && !ctx.statusMsgId) {
-                  clearTypingInterval(ctx);
-                  const h = getChannelHandler(ctx.channel);
-                  if (h) {
-                    try {
-                      if (h.typing) h.typing(ctx.chatId).catch(() => {});
-                      const sent = await h.send(ctx.chatId, 'thinking...');
-                      ctx.statusMsgId = sent.id;
-                      statusMessages.set(sessionKey, { channel: ctx.channel, chatId: ctx.chatId, messageId: sent.id });
-                      if (h.typing) {
-                        clearTypingInterval(ctx);
-                        ctx.typingInterval = setInterval(() => { h.typing!(ctx.chatId).catch(() => {}); }, 4500);
-                      }
-                    } catch {}
-                  }
-                }
-
                 const tl = toolLogs.get(sessionKey);
                 if (tl) {
                   // push previous tool as completed
                   if (tl.current) tl.completed.push({ name: tl.current.name, detail: tl.current.detail });
                   tl.current = { name: toolName, inputJson: '', detail: '' };
-                  // throttled status edit
-                  const sm = statusMessages.get(sessionKey);
-                  if (sm) {
-                    const now = Date.now();
-                    if (now - tl.lastEditAt >= 2500) {
-                      tl.lastEditAt = now;
-                      const text = buildToolStatusText(tl.completed, tl.current);
-                      const h = getChannelHandler(sm.channel);
-                      if (h) { h.edit(sm.messageId, text, sm.chatId).catch(() => {}); }
-                    }
-                  }
                 }
               }
             }
@@ -3064,14 +2261,6 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
                     broadcastStatus(sessionKey, 'tool_use', snap.currentTool.name, detail);
                   }
                 } catch {}
-                // force edit — detail is worth showing immediately
-                const sm = statusMessages.get(sessionKey);
-                if (sm) {
-                  tl.lastEditAt = Date.now();
-                  const text = buildToolStatusText(tl.completed, tl.current);
-                  const h = getChannelHandler(sm.channel);
-                  if (h) { h.edit(sm.messageId, text, sm.chatId).catch(() => {}); }
-                }
               }
             }
           }
@@ -3124,12 +2313,6 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
                     try { detail = extractToolDetail(toolName, JSON.parse(inputStr)); } catch {}
                     tl.current = { name: toolName, inputJson: inputStr, detail };
                     tl.lastEditAt = Date.now();
-                    const sm = statusMessages.get(sessionKey);
-                    if (sm) {
-                      const text = buildToolStatusText(tl.completed, tl.current);
-                      const h = getChannelHandler(sm.channel);
-                      if (h) { h.edit(sm.messageId, text, sm.chatId).catch(() => {}); }
-                    }
                   }
                 }
               }
@@ -3301,25 +2484,6 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
             }
 
 
-            // per-turn channel cleanup — delete status msg, send result, reset for next turn
-            const ctx = channelRunContexts.get(sessionKey);
-            if (ctx) {
-              clearTypingInterval(ctx);
-              const h = getChannelHandler(ctx.channel);
-              if (h && ctx.statusMsgId) {
-                try { await h.delete(ctx.statusMsgId, ctx.chatId); } catch {}
-                ctx.statusMsgId = undefined;
-              }
-              statusMessages.delete(sessionKey);
-              if (h && !usedMessageTool && agentText) {
-                try {
-                  const outboundText = appendRunSessionMarker(agentText, source, sessionKey, ctx.channel);
-                  const sent = await h.send(ctx.chatId, outboundText);
-                  registerRunReplyRef(source, sessionKey, ctx.channel, ctx.chatId, sent.id, outboundText);
-                } catch {}
-              }
-            }
-
             finishTaskRun(sessionKey, 'completed');
             turnEndedAt.set(sessionKey, Date.now());
 
@@ -3419,19 +2583,10 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
         turnEndedAt.delete(sessionKey);
         liveBgTasks.delete(sessionKey);
         runModels.delete(sessionKey);
+        runReady.get(sessionKey)?.resolve(false);
+        runReady.delete(sessionKey);
         // a stopped run never started the turns its waiting messages were for
         queuedUserMessages.delete(sessionKey);
-        // clean up any remaining channel context (typing indicator, status message)
-        const ctx = channelRunContexts.get(sessionKey);
-        if (ctx) {
-          clearTypingInterval(ctx);
-          if (ctx.statusMsgId) {
-            const h = getChannelHandler(ctx.channel);
-            if (h) { try { await h.delete(ctx.statusMsgId, ctx.chatId); } catch {} }
-          }
-          channelRunContexts.delete(sessionKey);
-        }
-        statusMessages.delete(sessionKey);
         toolLogs.delete(sessionKey);
         cancelPendingQuestionsForSession(sessionKey, 'cancelled');
         sessionSnapshots.delete(sessionKey);
@@ -4086,68 +3241,6 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
           if (!channelId) return { id, error: 'channel required' };
           await channelManager.stopChannel(channelId);
           return { id, result: { stopped: channelId } };
-        }
-
-        case 'channels.whatsapp.status': {
-          const authDir = config.channels?.whatsapp?.authDir || getDefaultAuthDir();
-          const linked = isWhatsAppLinked(authDir);
-          return { id, result: { linked } };
-        }
-
-        case 'channels.whatsapp.login': {
-          const authDir = config.channels?.whatsapp?.authDir || getDefaultAuthDir();
-          if (whatsappLoginInProgress) {
-            return { id, result: { success: true, started: true, inProgress: true } };
-          }
-
-          whatsappLoginInProgress = true;
-          broadcast({ event: 'whatsapp.login_status', data: { status: 'connecting' } });
-
-          void (async () => {
-            try {
-              const result = await loginWhatsApp(authDir, (qr) => {
-                broadcast({ event: 'whatsapp.qr', data: { qr } });
-                broadcast({ event: 'whatsapp.login_status', data: { status: 'qr_ready' } });
-              });
-
-              if (result.success) {
-                // auto-enable whatsapp in config
-                if (!config.channels) config.channels = {};
-                if (!config.channels.whatsapp) config.channels.whatsapp = {};
-                config.channels.whatsapp.enabled = true;
-                saveConfig(config);
-
-                broadcast({ event: 'whatsapp.login_status', data: { status: 'connected' } });
-
-                // auto-start the monitor
-                await channelManager.startChannel('whatsapp');
-              } else {
-                broadcast({ event: 'whatsapp.login_status', data: { status: 'failed', error: result.error } });
-              }
-            } catch (err) {
-              const error = err instanceof Error ? err.message : String(err);
-              broadcast({ event: 'whatsapp.login_status', data: { status: 'failed', error } });
-            } finally {
-              whatsappLoginInProgress = false;
-            }
-          })();
-
-          return { id, result: { success: true, started: true } };
-        }
-
-        case 'channels.whatsapp.logout': {
-          whatsappLoginInProgress = false;
-          await channelManager.stopChannel('whatsapp');
-          const authDir = config.channels?.whatsapp?.authDir || getDefaultAuthDir();
-          await logoutWhatsApp(authDir);
-
-          if (config.channels?.whatsapp) {
-            config.channels.whatsapp.enabled = false;
-            saveConfig(config);
-          }
-
-          broadcast({ event: 'whatsapp.login_status', data: { status: 'disconnected' } });
-          return { id, result: { success: true } };
         }
 
         case 'channels.telegram.status': {
@@ -5469,9 +4562,9 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
           }
 
           // channel policy keys: channels.<channel>.dmPolicy / groupPolicy
-          const policyMatch = key.match(/^channels\.(telegram|whatsapp)\.(dmPolicy|groupPolicy)$/);
+          const policyMatch = key.match(/^channels\.(telegram)\.(dmPolicy|groupPolicy)$/);
           if (policyMatch) {
-            const ch = policyMatch[1] as 'telegram' | 'whatsapp';
+            const ch = policyMatch[1] as 'telegram';
             const field = policyMatch[2] as 'dmPolicy' | 'groupPolicy';
             if (field === 'dmPolicy' && value !== 'open' && value !== 'allowlist') {
               return { id, error: 'dmPolicy must be open or allowlist' };
@@ -6776,14 +5869,12 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
             allowedPaths: config.gateway?.allowedPaths || [homedir()],
             deniedPaths: config.gateway?.deniedPaths || [],
             telegramAllowFrom: config.channels?.telegram?.allowFrom || [],
-            whatsappAllowFrom: config.channels?.whatsapp?.allowFrom || [],
           }};
         }
 
         case 'security.senders.list': {
           return { id, result: {
             telegram: config.channels?.telegram?.allowFrom || [],
-            whatsapp: config.channels?.whatsapp?.allowFrom || [],
           }};
         }
 
@@ -6799,14 +5890,6 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
               config.channels.telegram.allowFrom.push(senderId);
               saveConfig(config);
             }
-          } else if (channel === 'whatsapp') {
-            if (!config.channels) config.channels = {};
-            if (!config.channels.whatsapp) config.channels.whatsapp = {};
-            if (!config.channels.whatsapp.allowFrom) config.channels.whatsapp.allowFrom = [];
-            if (!config.channels.whatsapp.allowFrom.includes(senderId)) {
-              config.channels.whatsapp.allowFrom.push(senderId);
-              saveConfig(config);
-            }
           } else {
             return { id, error: `unsupported channel: ${channel}` };
           }
@@ -6820,9 +5903,6 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
           if (channel === 'telegram' && config.channels?.telegram?.allowFrom) {
             config.channels.telegram.allowFrom = config.channels.telegram.allowFrom.filter(s => s !== senderId);
             saveConfig(config);
-          } else if (channel === 'whatsapp' && config.channels?.whatsapp?.allowFrom) {
-            config.channels.whatsapp.allowFrom = config.channels.whatsapp.allowFrom.filter(s => s !== senderId);
-            saveConfig(config);
           }
           return { id, result: { removed: senderId, channel } };
         }
@@ -6830,16 +5910,15 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
         case 'security.tools.get': {
           return { id, result: {
             global: config.security?.tools || {},
-            whatsapp: config.channels?.whatsapp?.tools || {},
             telegram: config.channels?.telegram?.tools || {},
           }};
         }
 
         case 'security.tools.set': {
-          const target = params?.target as string;  // 'global' | 'whatsapp' | 'telegram'
+          const target = params?.target as string;  // 'global' | 'telegram'
           const allow = params?.allow as string[] | undefined;
           const deny = params?.deny as string[] | undefined;
-          if (!target) return { id, error: 'target required (global, whatsapp, telegram)' };
+          if (!target) return { id, error: 'target required (global, telegram)' };
 
           const policy: ToolPolicyConfig = {};
           if (allow !== undefined) policy.allow = allow;
@@ -6848,10 +5927,6 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
           if (target === 'global') {
             if (!config.security) config.security = {};
             config.security.tools = policy;
-          } else if (target === 'whatsapp') {
-            if (!config.channels) config.channels = {};
-            if (!config.channels.whatsapp) config.channels.whatsapp = {};
-            config.channels.whatsapp.tools = policy;
           } else if (target === 'telegram') {
             if (!config.channels) config.channels = {};
             if (!config.channels.telegram) config.channels.telegram = {};
@@ -6871,10 +5946,6 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
               denied: config.gateway?.deniedPaths || [],
               alwaysDenied: ALWAYS_DENIED,
             },
-            whatsapp: {
-              allowed: config.channels?.whatsapp?.allowedPaths || [],
-              denied: config.channels?.whatsapp?.deniedPaths || [],
-            },
             telegram: {
               allowed: config.channels?.telegram?.allowedPaths || [],
               denied: config.channels?.telegram?.deniedPaths || [],
@@ -6886,17 +5957,12 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
           const target = params?.target as string;
           const allowed = params?.allowed as string[] | undefined;
           const denied = params?.denied as string[] | undefined;
-          if (!target) return { id, error: 'target required (global, whatsapp, telegram)' };
+          if (!target) return { id, error: 'target required (global, telegram)' };
 
           if (target === 'global') {
             if (!config.gateway) config.gateway = {};
             if (allowed !== undefined) config.gateway.allowedPaths = allowed;
             if (denied !== undefined) config.gateway.deniedPaths = denied;
-          } else if (target === 'whatsapp') {
-            if (!config.channels) config.channels = {};
-            if (!config.channels.whatsapp) config.channels.whatsapp = {};
-            if (allowed !== undefined) config.channels.whatsapp.allowedPaths = allowed;
-            if (denied !== undefined) config.channels.whatsapp.deniedPaths = denied;
           } else if (target === 'telegram') {
             if (!config.channels) config.channels = {};
             if (!config.channels.telegram) config.channels.telegram = {};
@@ -7359,7 +6425,275 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
   });
 
   // start channels
+  // one path for a message into any session: joins the live run, waits for one that is starting,
+  // or starts a run. used by telegram (topics, replies, late answers, retries)
+  async function sendToSession(p: { sessionKey: string; prompt: string; images?: Array<{ data: string; mediaType: string }>; source: string; channel: string; chatId: string; replyToId?: string }): Promise<void> {
+    let session = sessionRegistry.get(p.sessionKey);
+    if (!session) {
+      const [ch, chatType, ...rest] = p.sessionKey.split(':');
+      const chatId = rest.join(':');
+      session = sessionRegistry.getOrCreate({ channel: ch, chatType: (chatType || 'dm') as 'dm', chatId });
+      fileSessionManager.setMetadata(session.sessionId, { channel: ch, chatId, chatType: 'dm' });
+    }
+    const key = session.key;
+    const fromPhoneToDesktop = key.startsWith('desktop:');
+    const prompt = fromPhoneToDesktop ? `${p.prompt}\n\n(sent from Telegram on the phone)` : p.prompt;
+    sessionRegistry.incrementMessages(key);
+    broadcastSessionUpdate(key);
+
+    if (session.activeRun && !runHandles.get(key)?.active) {
+      const ready = runReady.get(key);
+      if (ready) await Promise.race([ready.promise, new Promise(r => setTimeout(r, 60_000))]);
+    }
+    const handle = runHandles.get(key);
+    const content: Array<Record<string, unknown>> = [];
+    for (const img of p.images || []) content.push({ type: 'image', source: { type: 'base64', media_type: img.mediaType, data: img.data } });
+    content.push({ type: 'text', text: prompt });
+    const metadata = { channel: p.channel, chatId: p.chatId, body: p.prompt };
+    if (handle?.active) {
+      const queueId = handle.inject(prompt, p.images);
+      if (queueId) {
+        const busy = !!sessionRegistry.get(key)?.activeRun;
+        if (busy) {
+          const waiting = queuedUserMessages.get(key) || [];
+          waiting.push({ id: queueId, sessionId: session.sessionId, content, metadata });
+          queuedUserMessages.set(key, waiting);
+        } else {
+          fileSessionManager.append(session.sessionId, { type: 'user', timestamp: new Date().toISOString(), content: { type: 'user', message: { role: 'user', content } }, metadata: metadata as any });
+          sessionRegistry.setActiveRun(key, true);
+          broadcast({ event: 'status.update', data: { activeRun: true, source: p.source, sessionKey: key } });
+        }
+        broadcast({ event: 'agent.user_message', data: { source: p.source, sessionKey: key, prompt: p.prompt, injected: true, timestamp: Date.now(), ...(busy ? { queuedId: queueId } : {}) } });
+        return;
+      }
+    }
+    void handleAgentRun({
+      prompt,
+      images: p.images,
+      sessionKey: key,
+      source: p.source,
+      channel: fromPhoneToDesktop ? undefined : p.channel,
+      messageMetadata: { channel: p.channel, chatId: p.chatId, chatType: 'dm', body: p.prompt, replyToId: p.replyToId },
+    }).catch(err => {
+      broadcast({ event: 'agent.error', data: { source: p.source, sessionKey: key, error: err instanceof Error ? err.message : String(err), timestamp: Date.now() } });
+    });
+  }
+
+  function sessionTitle(sessionId: string): string | undefined {
+    const name = fileSessionManager.getMetadata(sessionId)?.name;
+    if (name) return name;
+    try {
+      const row = getDb().prepare("SELECT content FROM messages WHERE session_id = ? AND type = 'user' ORDER BY rowid LIMIT 1").get(sessionId) as { content: string } | undefined;
+      if (!row) return undefined;
+      const c = JSON.parse(row.content);
+      const parts = c?.message?.content;
+      const text = typeof parts === 'string' ? parts : Array.isArray(parts) ? parts.filter((x: any) => x.type === 'text').map((x: any) => x.text).join(' ') : '';
+      const clean = text.replace(/<[^>]+>/g, ' ').replace(/\(sent from Telegram on the phone\)/, '').replace(/\s+/g, ' ').trim();
+      return clean ? (clean.length > 48 ? clean.slice(0, 47) + '…' : clean) : undefined;
+    } catch { return undefined; }
+  }
+
+  function lastUserPrompt(sessionKey: string): string | undefined {
+    const s = sessionRegistry.get(sessionKey);
+    if (!s) return undefined;
+    try {
+      const rows = getDb().prepare("SELECT content FROM messages WHERE session_id = ? AND type = 'user' ORDER BY rowid DESC LIMIT 5").all(s.sessionId) as Array<{ content: string }>;
+      for (const r of rows) {
+        const c = JSON.parse(r.content);
+        const parts = c?.message?.content;
+        const text = typeof parts === 'string' ? parts : Array.isArray(parts) ? parts.filter((x: any) => x.type === 'text').map((x: any) => x.text).join('\n') : '';
+        const isToolResult = Array.isArray(parts) && parts.some((x: any) => x.type === 'tool_result');
+        if (text.trim() && !isToolResult) return text.replace(/\n\n\(sent from Telegram on the phone\)$/, '');
+      }
+    } catch { /* none */ }
+    return undefined;
+  }
+
+  async function claudeModelChoices(): Promise<{ choices: ModelChoice[]; efforts: Record<string, string[]> }> {
+    const fresh = claudeModelCatalog && Date.now() - claudeModelCatalog.at < 10 * 60_000;
+    if (!fresh) {
+      const claude = await getProviderByName('claude');
+      if (claude.getModelCatalog) claudeModelCatalog = { at: Date.now(), data: await claude.getModelCatalog() };
+    }
+    const rows = ((claudeModelCatalog?.data as any)?.models || []) as Array<{ value: string; resolvedModel?: string; displayName: string; supportedEffortLevels?: string[] }>;
+    const seen = new Set<string>();
+    const choices: ModelChoice[] = [];
+    const efforts: Record<string, string[]> = {};
+    // aliases name the current model of each family, as in the desktop picker
+    for (const r of rows) {
+      if (r.value === 'default' || !r.resolvedModel || r.resolvedModel === r.value || seen.has(r.resolvedModel)) continue;
+      seen.add(r.resolvedModel);
+      choices.push({ value: r.resolvedModel, label: r.displayName });
+      if (r.supportedEffortLevels) efforts[r.resolvedModel] = r.supportedEffortLevels;
+    }
+    return { choices, efforts };
+  }
+  let effortCache: Record<string, string[]> = {};
+
+  function buildSurfaceBridge(): SurfaceBridge {
+    return {
+      sendToSession,
+      telegramSessionKey: (chatId, threadId) => sessionRegistry.makeKey({ channel: 'telegram', chatType: 'dm', chatId: threadId ? `${chatId}:${threadId}` : chatId }),
+      meta: (sk) => {
+        const s = sessionRegistry.get(sk);
+        if (!s) return undefined;
+        const md = fileSessionManager.getMetadata(s.sessionId);
+        return {
+          title: sessionTitle(s.sessionId),
+          channel: s.channel,
+          source: activeRunSources.get(sk),
+          active: !!s.activeRun,
+          model: runModels.get(sk) || md?.model || config.model,
+          effort: effortBySession.get(sk) || config.reasoningEffort,
+          fast: fastModes.get(sk) === true,
+          provider: config.provider?.name || 'claude',
+        };
+      },
+      recentSessions: (limit) => sessionRegistry.list()
+        .filter(s => s.messageCount > 0 && (s.channel === 'desktop' || s.channel === 'telegram'))
+        .sort((a, b) => b.lastMessageAt - a.lastMessageAt)
+        .slice(0, limit)
+        .map(s => ({ sessionKey: s.key, title: sessionTitle(s.sessionId) || 'Session', updatedAt: s.lastMessageAt, active: !!s.activeRun })),
+      interrupt: async (sk) => {
+        const h = runHandles.get(sk);
+        if (h?.active && h.interrupt && sessionRegistry.get(sk)?.activeRun) { await h.interrupt(); return true; }
+        const ac = activeAbortControllers.get(sk);
+        if (ac && sessionRegistry.get(sk)?.activeRun) { ac.abort(); return true; }
+        return false;
+      },
+      reset: async (sk) => {
+        // the live cli holds the old context: close it, then forget the sdk session
+        const h = runHandles.get(sk);
+        try { h?.close(); } catch { /* gone */ }
+        activeAbortControllers.get(sk)?.abort();
+        const old = sessionRegistry.get(sk);
+        if (old) fileSessionManager.setMetadata(old.sessionId, { sdkSessionId: undefined });
+        sessionRegistry.remove(sk);
+      },
+      setModel: async (sk, model) => {
+        if (!sk) {
+          config.model = model;
+          saveConfig(config);
+          broadcast({ event: 'config.update', data: { key: 'model', value: model } });
+          return;
+        }
+        const s = sessionRegistry.get(sk);
+        if (s) fileSessionManager.setMetadata(s.sessionId, { model });
+        const h = runHandles.get(sk);
+        if (h?.active && h.setModel) { await h.setModel(model); runModels.set(sk, model); }
+        if (s) broadcast({ event: 'sessions.update', data: { sessionId: s.sessionId, model } });
+      },
+      setEffort: async (sk, level) => {
+        effortBySession.set(sk, level);
+        const h = runHandles.get(sk);
+        if (h?.active && h.setEffort) await h.setEffort(level);
+      },
+      setFast: async (sk, on) => {
+        fastModes.set(sk, on);
+        const h = runHandles.get(sk);
+        if (h?.active && h.setFastMode) await h.setFastMode(on);
+      },
+      models: async () => {
+        const { choices, efforts } = await claudeModelChoices();
+        effortCache = efforts;
+        return choices;
+      },
+      efforts: (model) => (model && effortCache[model]) || ['low', 'medium', 'high', 'xhigh', 'max'],
+      answerQuestion: (requestId, answers) => {
+        const pending = pendingQuestions.get(requestId);
+        if (!pending) return false;
+        pendingQuestions.delete(requestId);
+        clearTimeout(pending.timeout);
+        updateQuestionState(requestId, 'answered', pending.sessionKey, answers);
+        pending.resolve(answers);
+        return true;
+      },
+      resolveApproval: (requestId, approved, o) => {
+        const pending = pendingApprovals.get(requestId);
+        if (!pending) return false;
+        pendingApprovals.delete(requestId);
+        if (pending.timeout) clearTimeout(pending.timeout);
+        if (approved && o?.allowForSession && pending.sessionKey) {
+          const set = sessionAllowedTools.get(pending.sessionKey) || new Set<string>();
+          set.add(pending.toolName);
+          sessionAllowedTools.set(pending.sessionKey, set);
+        }
+        pending.resolve(approved ? { approved: true } : { approved: false, reason: o?.reason || 'user denied' });
+        broadcast({ event: 'agent.tool_approval_resolved', data: { requestId, approved, timestamp: Date.now() } });
+        return true;
+      },
+      switchAndRetry: async (sk, target) => {
+        if (target.provider) return 'switching provider per session is not supported yet';
+        const prompt = lastUserPrompt(sk);
+        if (target.model) await buildSurfaceBridge().setModel(sk, target.model);
+        const h = runHandles.get(sk);
+        if (h?.active && h.interrupt && sessionRegistry.get(sk)?.activeRun) await h.interrupt().catch(() => {});
+        if (!prompt) return target.model ? `now on ${target.model}` : 'nothing to retry';
+        const owner = ownerChatIds.get('telegram') || '';
+        await sendToSession({ sessionKey: sk, prompt, source: activeRunSources.get(sk) || `telegram/${owner}`, channel: 'telegram', chatId: owner });
+        return target.model ? `answering on ${target.model.replace(/^claude-/, '')}` : 'retrying';
+      },
+      home: (): HomeData => {
+        const waiting: HomeData['waiting'] = [];
+        for (const [, q] of pendingQuestions) if (q.sessionKey) waiting.push({ sessionKey: q.sessionKey, what: `Question in ${sessionTitle(sessionRegistry.get(q.sessionKey)?.sessionId || '') || 'a session'}` });
+        for (const [, a] of pendingApprovals) if (a.sessionKey) waiting.push({ sessionKey: a.sessionKey, what: `Approve ${a.toolName} in ${sessionTitle(sessionRegistry.get(a.sessionKey)?.sessionId || '') || 'a session'}` });
+        const running = sessionRegistry.list().filter(s => s.activeRun).map(s => {
+          const snap = sessionSnapshots.get(s.key);
+          return { sessionKey: s.key, title: sessionTitle(s.sessionId) || s.key, headline: snap?.currentTool?.name, since: undefined };
+        });
+        let tasks: HomeData['tasks'] = [];
+        try { tasks = loadTasks().tasks.filter(t => t.status === 'in_progress').map(t => ({ id: String(t.id), title: t.title })); } catch { /* none */ }
+        const next = (scheduler?.listItems() || [])
+          .filter(i => i.enabled !== false && i.nextRunAt && i.id !== AUTONOMOUS_SCHEDULE_ID)
+          .map(i => ({ title: i.summary, at: Date.parse(i.nextRunAt!) }))
+          .filter(i => i.at > Date.now())
+          .sort((a, b) => a.at - b.at);
+        return { waiting, running, tasks, next, failed: [] };
+      },
+      desktopConnected: () => Array.from(clients.values()).some(c => c.authenticated),
+      scheduleTitle: (id) => scheduler?.listItems().find(i => i.id === id)?.summary,
+      tryReauth: (chatId, text) => handleReauthReply(chatId, text),
+      recap: (sk) => {
+        const s = sessionRegistry.get(sk);
+        if (!s) return '';
+        try {
+          const rows = getDb().prepare("SELECT type, content FROM messages WHERE session_id = ? AND type IN ('user','assistant') ORDER BY rowid DESC LIMIT 12").all(s.sessionId) as Array<{ type: string; content: string }>;
+          let lastUser = '', lastAnswer = '';
+          for (const r of rows) {
+            const c = JSON.parse(r.content);
+            const parts = c?.message?.content;
+            const text = typeof parts === 'string' ? parts : Array.isArray(parts) ? parts.filter((x: any) => x.type === 'text').map((x: any) => x.text).join('\n') : '';
+            if (!text.trim()) continue;
+            if (r.type === 'assistant' && !lastAnswer) lastAnswer = text;
+            if (r.type === 'user' && !lastUser) lastUser = text;
+            if (lastUser && lastAnswer) break;
+          }
+          const cut = (t: string, n: number) => (t.length > n ? t.slice(0, n - 1) + '…' : t);
+          return [lastUser ? `> ${cut(lastUser.replace(/<[^>]+>/g, '').trim(), 300).replace(/\n/g, '\n> ')}` : '', lastAnswer ? cut(lastAnswer, 900) : ''].filter(Boolean).join('\n\n');
+        } catch { return ''; }
+      },
+    };
+  }
+
+  const tgCfg = config.channels?.telegram;
+  if (tgCfg?.enabled) {
+    const owner = tgCfg.allowFrom?.[0];
+    if (owner) { ownerChatIds.set('telegram', String(owner)); persistOwnerChatIds(); }
+    telegramSurface = new TelegramSurface(buildSurfaceBridge(), {
+      tokenFile: tgCfg.tokenFile,
+      allowFrom: tgCfg.allowFrom,
+      topics: tgCfg.topics !== false,
+      autoSwitchOnLimit: tgCfg.autoSwitchOnLimit !== false,
+    });
+  }
   await channelManager.startAll();
+  // electron forwards sleep/wake so the bot's profile line says when the mac can't answer
+  const parentPort = (process as any).parentPort;
+  parentPort?.on?.('message', (e: { data?: { type?: string; state?: string } }) => {
+    if (e?.data?.type !== 'power') return;
+    if (e.data.state === 'suspend') void telegramSurface?.onSuspend();
+    else void telegramSurface?.onResume();
+  });
 
   // Start HTTP auth fallback server (Phase 2)
   let httpAuth: HttpAuthServer | null = null;

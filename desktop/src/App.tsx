@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect, useRef, useCallback } from 'react';
-import { dorabotImg, whatsappImg, telegramImg } from './assets';
+import { dorabotImg, telegramImg } from './assets';
 import { useGateway, type NotifiableEvent } from './hooks/useGateway';
 import { useTabs, isChatTab } from './hooks/useTabs';
 import type { Tab, TabType } from './hooks/useTabs';
@@ -33,7 +33,7 @@ import type { Palette as PaletteId } from './lib/palettes';
 import { ToastContainer } from './components/ToastContainer';
 import { FILE_PREVIEW_EVENT } from './lib/file-preview';
 
-type SessionFilter = 'all' | 'desktop' | 'telegram' | 'whatsapp' | 'calendar';
+type SessionFilter = 'all' | 'desktop' | 'telegram' | 'calendar';
 
 const SESSION_PAGE = 30;
 type UpdateState = {
@@ -245,7 +245,7 @@ export default function App() {
   const [sessionFilter, setSessionFilter] = useState<SessionFilter>('all');
   const [sessionLimit, setSessionLimit] = useState(SESSION_PAGE);
   const sessionSentinelRef = useRef<HTMLDivElement | null>(null);
-  const [selectedChannel, setSelectedChannel] = useState<'whatsapp' | 'telegram'>('whatsapp');
+  const [selectedChannel, setSelectedChannel] = useState<'telegram'>('telegram');
   const [showOnboarding, setShowOnboarding] = useState(false);
   const onboardingCheckedRef = useRef(false);
   const onboardingCompletedRef = useRef(localStorage.getItem(ONBOARDING_COMPLETED_KEY) === 'true');
@@ -590,9 +590,7 @@ export default function App() {
           const channelLabel = event.channel.charAt(0).toUpperCase() + event.channel.slice(1);
           const channelIcon = event.channel === 'telegram'
             ? <img src={telegramImg} className="w-4 h-4" alt="" />
-            : event.channel === 'whatsapp'
-              ? <img src={whatsappImg} className="w-4 h-4" alt="" />
-              : <MessageSquare className="w-4 h-4 text-muted-foreground" />;
+            : <MessageSquare className="w-4 h-4 text-muted-foreground" />;
           toast(`${sender}`, {
             description: preview,
             icon: channelIcon,
@@ -975,7 +973,6 @@ export default function App() {
   }, [layout, tabState]);
 
   const channelIcon = (ch?: string) => {
-    if (ch === 'whatsapp') return <img src={whatsappImg} className="w-3 h-3" alt="W" />;
     if (ch === 'telegram') return <img src={telegramImg} className="w-3 h-3" alt="T" />;
     if (ch === 'calendar') return <Clock className="w-3 h-3 opacity-50" />;
     return <MessageSquare className="w-3 h-3 opacity-50" />;
@@ -1383,7 +1380,6 @@ export default function App() {
                       <option value="all">all</option>
                       <option value="desktop">desktop</option>
                       <option value="telegram">telegram</option>
-                      <option value="whatsapp">whatsapp</option>
                       <option value="calendar">schedule</option>
                     </select>
                   </div>
@@ -1639,7 +1635,7 @@ export default function App() {
                 <SessionHistory
                   sessions={gw.sessions}
                   onOpenSession={(session) => {
-                    // Build correct sessionKey from session metadata (works for desktop, telegram, whatsapp)
+                    // Build correct sessionKey from session metadata (works for desktop and telegram)
                     const channel = session.channel || 'desktop';
                     const chatType = session.chatType || 'dm';
                     const chatId = session.chatId || session.id;

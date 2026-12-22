@@ -12,7 +12,6 @@ import { listAgentNames, describeAgents } from './agents/definitions.js';
 import { startScheduler, loadCalendarItems, migrateCronToCalendar } from './calendar/scheduler.js';
 import { startGateway } from './gateway/index.js';
 import { getAllChannelStatuses } from './channels/index.js';
-import { loginWhatsApp, logoutWhatsApp, isWhatsAppLinked } from './channels/whatsapp/index.js';
 import { ensureWorkspace } from './workspace.js';
 
 async function readStdin(): Promise<string> {
@@ -211,10 +210,6 @@ async function main(): Promise<void> {
       model: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
       version: { type: 'boolean', short: 'v' },
-      // whatsapp commands
-      'whatsapp-login': { type: 'boolean' },
-      'whatsapp-logout': { type: 'boolean' },
-      'whatsapp-status': { type: 'boolean' },
     },
     allowPositionals: true,
   });
@@ -243,11 +238,6 @@ Options:
   -h, --help              Show help
   -v, --version           Show version
 
-WhatsApp Commands:
-  --whatsapp-login        Link WhatsApp account via QR code
-  --whatsapp-logout       Unlink WhatsApp account
-  --whatsapp-status       Check WhatsApp connection status
-
 Commands (interactive mode):
   /new                    Start new session
   /resume <id>            Resume session
@@ -273,23 +263,6 @@ Commands (interactive mode):
   // override model if specified
   if (values.model) {
     config.model = values.model;
-  }
-
-  // whatsapp commands
-  if (values['whatsapp-login']) {
-    const result = await loginWhatsApp(config.channels?.whatsapp?.authDir);
-    process.exit(result.success ? 0 : 1);
-  }
-
-  if (values['whatsapp-logout']) {
-    await logoutWhatsApp(config.channels?.whatsapp?.authDir);
-    process.exit(0);
-  }
-
-  if (values['whatsapp-status']) {
-    const linked = isWhatsAppLinked(config.channels?.whatsapp?.authDir);
-    console.log(`WhatsApp: ${linked ? 'linked' : 'not linked'}`);
-    process.exit(0);
   }
 
   // gateway mode - run channels + scheduler (all managed by gateway)

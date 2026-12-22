@@ -17,7 +17,7 @@ For SDK/API questions, check official SDK documentation and API docs via Codex-a
 - **Backend**: Node.js + TypeScript, Codex Agent SDK (`@anthropic-ai/Codex-agent-sdk`)
 - **Gateway**: WebSocket RPC server over Unix socket `~/.dorabot/gateway.sock` (`src/gateway/server.ts`)
 - **Desktop**: Electron + Vite + React in `desktop/`
-- **Channels**: WhatsApp (Baileys), Telegram (grammy)
+- **Channels**: Telegram (grammy), rendered by `src/gateway/telegram-surface.ts` over the same session events the desktop gets
 - **Database**: SQLite (`~/.dorabot/dorabot.db`) via better-sqlite3, WAL mode
 - **Tools**: MCP server — `message`, `browser`, `screenshot`, `calendar` (4 tools), `goals` (4 tools)
 - **Browser**: Playwright-core via CDP, persistent profile at `~/.dorabot/browser/profile/`, port 19222
@@ -54,7 +54,8 @@ npm run dev:cli                      # interactive CLI mode
 - `src/gateway/server.ts` — WebSocket RPC server, 71 RPC methods, agent run queue, tool approval system
 - `src/gateway/types.ts` — `WsMessage`, `WsResponse`, `WsEvent`, `SessionInfo` types
 - `src/gateway/session-registry.ts` — in-memory session tracking, backed by SQLite `sessions` table
-- `src/gateway/channel-manager.ts` — start/stop WhatsApp and Telegram monitors
+- `src/gateway/channel-manager.ts` — start/stop the Telegram surface and report its status
+- `src/gateway/telegram-surface.ts` — Telegram renderer + inbound router: topics per session, receipts, progress message, questions/approvals for every session, limit card, /status /model /stop /new /sessions, pinned Home
 
 ### Sessions & Database
 - `src/session/manager.ts` — SQLite-backed session/message storage (sessions + messages tables)
@@ -68,7 +69,6 @@ npm run dev:cli                      # interactive CLI mode
 
 ### Channels
 - `src/channels/types.ts` — `InboundMessage`, `ChannelHandler`, `SendOptions`
-- `src/channels/whatsapp/` — Baileys socket, monitor, send/edit/delete, QR login
 - `src/channels/telegram/` — grammy bot, long-polling runner, markdown→HTML conversion
 
 ### Tools
@@ -122,7 +122,7 @@ User message → CLI or Gateway RPC
   → return AgentResult { sessionId, result, messages, usage }
 ```
 
-Channel messages wrapped in `<incoming_message>` tags. Desktop auto-sends responses. WhatsApp/Telegram require agent to use `message` tool (tracked via `usedMessageTool` flag).
+Telegram messages go through `sendToSession()` (inject into the live run, wait for one that is starting, else start one). The surface delivers each turn's answer; the agent uses the `message` tool only to reach someone else or send files. Scheduled runs (`calendar/*`) ping the owner through the `message` tool, stamped into their topic by a PreToolUse hook.
 
 ## Workspace
 
@@ -156,30 +156,28 @@ Key settings:
 - `sandbox.mode` — off | non-main | all
 - `security.approvalMode` — approve-sensitive | autonomous | lockdown
 
-Path access: `isPathAllowed()` checks ALWAYS_DENIED list first (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.dorabot/whatsapp/auth`, `~/.dorabot/gateway-token`), then allowed list (default: `~/`, `/tmp`). Channel-specific overrides supported.
+Path access: `isPathAllowed()` checks ALWAYS_DENIED list first (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.dorabot/whatsapp/auth` (old installs), `~/.dorabot/gateway-token`), then allowed list (default: `~/`, `/tmp`). Channel-specific overrides supported.
 
 ## Patterns
 
 - **Channel handler registry**: `registerChannelHandler(channel, {send, edit, delete})` at monitor startup, `getChannelHandler(channel)` in message tool
 - **Per-session run queue**: `runQueues` map ensures one agent run at a time per session key, concurrent messages queued
-- **Session keys**: `channel:chatType:chatId` (e.g., `whatsapp:dm:1234567890`, `desktop:dm:default`)
+- **Session keys**: `channel:chatType:chatId` (e.g., `telegram:dm:1234567890:40628` for a topic, `desktop:dm:default`)
 - **Two session IDs**: our `sessionId` (JSONL filename) and SDK's `sdkSessionId` (UUID for resume)
-- **Status messages**: send "thinking..." on channel, edit with response or delete if agent used message tool
+- **Telegram status**: reaction receipts on the user's message, one silent progress message (headline + collapsed tool log + Stop) edited at most every 3 s, deleted when the answer lands
 - **Streaming**: SDK generator yields `stream_event` with `content_block_start/delta/stop`, broadcast to WS clients
 - **Tool approval**: 3 tiers (auto-allow, notify, require-approval), 5-minute timeout, inline keyboard on Telegram
 - **Idle timeout**: 4 hours resets session on next message
 
 ## Gotchas
 
-- WhatsApp `replyTo` is `string` but Baileys expects `{ key: any }` — don't pass directly
-- Baileys `stanzaId` can be `null`, needs `|| undefined` for `string | undefined` type
 - `import { WebSocket } from 'ws'` (not `import type`) when using `.OPEN` constant
 - Desktop uses electron-vite — single `electron.vite.config.ts` handles main, preload, and renderer builds
 - Single `tsconfig.json` covers both `src/` (renderer) and `electron/` (main/preload)
-- Telegram parse mode always HTML, never Markdown — `markdownToTelegramHtml()` converts
+- Telegram text is sent with entities, never parse_mode: `markdownToEntities()` in `src/channels/telegram/format.ts`; split with `splitFormatted()`
 - `page.accessibility.snapshot()` deprecated in Playwright 1.58+ — use DOM evaluation
 - Browser refs invalidate after any navigation — always re-snapshot after clicking links
-- WhatsApp JID: DM = `12345@s.whatsapp.net`, Group = `xyz@g.us`
+- Only one process may poll a bot: a second poller gets 409. The scratch smoke (`scripts/smoke-telegram.ts`) takes the bot from the live gateway
 - Telegram message timestamps are seconds (not ms) — multiply by 1000
 - `cleanEnvForSdk()` strips VSCODE_* vars to prevent file watcher crashes
 - Gateway token is in ALWAYS_DENIED — agent cannot read it

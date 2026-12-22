@@ -202,7 +202,6 @@ export function ensureWorkspace(dir?: string): void {
   mkdirSync(TMP_DIR, { recursive: true });
   mkdirSync(TELEGRAM_DIR, { recursive: true });
   mkdirSync(TELEGRAM_MEDIA_DIR, { recursive: true });
-  mkdirSync(WHATSAPP_DIR, { recursive: true });
   mkdirSync(BROWSER_PROFILE_DIR, { recursive: true });
 
   // Clean up legacy TLS directory (removed in v0.2.13, replaced by Unix sockets)

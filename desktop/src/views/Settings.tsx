@@ -293,7 +293,7 @@ export function SettingsView({ gateway }: Props) {
 
                 {sandboxMode === 'non-main' && (
                   <div className="text-[10px] text-muted-foreground bg-muted/50 rounded px-2 py-1.5">
-                    desktop runs unsandboxed, messaging channels (whatsapp/telegram) run in sandbox
+                    desktop runs unsandboxed, telegram runs in sandbox
                   </div>
                 )}
               </div>
@@ -1380,7 +1380,6 @@ const TOOL_NAMES = [
 function ToolPoliciesCard({ gateway, disabled }: { gateway: ReturnType<typeof useGateway>; disabled: boolean }) {
   const [policies, setPolicies] = useState<{
     global: { allow?: string[]; deny?: string[] };
-    whatsapp: { allow?: string[]; deny?: string[] };
     telegram: { allow?: string[]; deny?: string[] };
   } | null>(null);
   const [newDeny, setNewDeny] = useState('');
@@ -1390,7 +1389,7 @@ function ToolPoliciesCard({ gateway, disabled }: { gateway: ReturnType<typeof us
     gateway.getToolPolicies().then(setPolicies).catch(() => {});
   }, [gateway.connectionState]);
 
-  const addDeny = async (target: 'global' | 'whatsapp' | 'telegram', tool: string) => {
+  const addDeny = async (target: 'global' | 'telegram', tool: string) => {
     if (!policies || !tool.trim()) return;
     const current = policies[target]?.deny || [];
     if (current.includes(tool)) return;
@@ -1399,7 +1398,7 @@ function ToolPoliciesCard({ gateway, disabled }: { gateway: ReturnType<typeof us
     setPolicies(prev => prev ? { ...prev, [target]: { ...prev[target], deny: newDenyList } } : prev);
   };
 
-  const removeDeny = async (target: 'global' | 'whatsapp' | 'telegram', tool: string) => {
+  const removeDeny = async (target: 'global' | 'telegram', tool: string) => {
     if (!policies) return;
     const newDenyList = (policies[target]?.deny || []).filter(t => t !== tool);
     await gateway.setToolPolicy(target, policies[target]?.allow, newDenyList);

@@ -71,17 +71,6 @@ export type CalendarConfig = {
   tickIntervalMs?: number;
 };
 
-export type WhatsAppChannelConfig = {
-  enabled?: boolean;
-  authDir?: string;
-  accountId?: string;
-  dmPolicy?: 'open' | 'allowlist';
-  groupPolicy?: 'open' | 'allowlist' | 'disabled';
-  allowFrom?: string[];
-  tools?: ToolPolicyConfig;
-  allowedPaths?: string[];
-  deniedPaths?: string[];
-};
 
 export type TelegramChannelConfig = {
   enabled?: boolean;
@@ -94,10 +83,13 @@ export type TelegramChannelConfig = {
   tools?: ToolPolicyConfig;
   allowedPaths?: string[];
   deniedPaths?: string[];
+  /** one topic per session in the private chat (default on) */
+  topics?: boolean;
+  /** at a model limit, continue on a lighter model of the same plan (default on) */
+  autoSwitchOnLimit?: boolean;
 };
 
 export type ChannelsConfig = {
-  whatsapp?: WhatsAppChannelConfig;
   telegram?: TelegramChannelConfig;
 };
 
@@ -252,7 +244,7 @@ const RESOLVED_CWD = process.env.DORABOT_ELECTRON ? join(homedir(), 'Desktop') :
 
 const DEFAULT_CONFIG: Config = {
   provider: { name: 'claude' },
-  model: 'claude-opus-5-5',
+  model: 'claude-opus-5-6',
   permissionMode: 'default',
   skills: {
     enabled: [],
@@ -275,6 +267,8 @@ const DEFAULT_CONFIG: Config = {
   cwd: RESOLVED_CWD,
 };
 
+const PAST_DEFAULT_MODELS = ['claude-sonnet-5', 'claude-opus-5-5'];
+
 export async function loadConfig(configPath?: string): Promise<Config> {
   const paths = [
     configPath,
@@ -287,6 +281,8 @@ export async function loadConfig(configPath?: string): Promise<Config> {
       try {
         const content = readFileSync(p, 'utf-8');
         const userConfig = JSON.parse(content);
+        // old saveConfig wrote the default model into the file, freezing users on it
+        if (PAST_DEFAULT_MODELS.includes(userConfig.model)) delete userConfig.model;
         loadedConfigPath = p;
         return mergeConfig(DEFAULT_CONFIG, userConfig);
       } catch {
@@ -333,13 +329,17 @@ export function saveConfig(config: Config): void {
   const configPath = getConfigPath();
   const dir = dirname(configPath);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n');
+  // the default model is never written, so a new default reaches everyone
+  const { model, ...rest } = config;
+  const out = model && model !== DEFAULT_CONFIG.model ? { ...rest, model } : rest;
+  writeFileSync(configPath, JSON.stringify(out, null, 2) + '\n');
 }
 
 export const ALWAYS_DENIED = [
   '~/.ssh',
   '~/.gnupg',
   '~/.aws',
+  // whatsapp was removed; older installs still hold its session keys here
   toHomeAlias(WHATSAPP_AUTH_DIR),
   toHomeAlias(GATEWAY_TOKEN_PATH),
   toHomeAlias(GATEWAY_SOCKET_PATH),

@@ -50,6 +50,8 @@ export type AgentOptions = {
   messageMetadata?: MessageMetadata;
   onRunReady?: (handle: RunHandle) => void;
   lastPulseAt?: number;
+  /** the channel delivers the final answer itself (false for scheduled runs that ping by message tool) */
+  autoReply?: boolean;
 };
 
 export type AgentResult = {
@@ -83,6 +85,7 @@ export async function runAgent(opts: AgentOptions): Promise<AgentResult> {
     hooks: customHooks,
     messageMetadata,
     lastPulseAt,
+    autoReply,
   } = opts;
 
   const startTime = Date.now();
@@ -116,6 +119,7 @@ export async function runAgent(opts: AgentOptions): Promise<AgentResult> {
     extraContext,
     workspaceFiles,
     lastPulseAt,
+    autoReply,
   });
 
   // create MCP server for custom tools
@@ -272,6 +276,7 @@ export async function* streamAgent(opts: AgentOptions): AsyncGenerator<unknown, 
     hooks: customHooks,
     messageMetadata,
     lastPulseAt,
+    autoReply,
   } = opts;
 
   const startTime = Date.now();
@@ -300,6 +305,7 @@ export async function* streamAgent(opts: AgentOptions): AsyncGenerator<unknown, 
     extraContext,
     workspaceFiles,
     lastPulseAt,
+    autoReply,
   });
 
   const mcpServer = createAgentMcpServer();

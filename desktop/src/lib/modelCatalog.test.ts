@@ -53,6 +53,20 @@ describe('claudeModelsFromCatalog', () => {
     expect(claudeModelsFromCatalog(CATALOG, 'claude-gone-1').map(o => o.value)).toContain('claude-gone-1');
   });
 
+  it('shows 5.6 from the cli 2.1.354 rows, where the default still resolves to opus 5.5', () => {
+    const rows = [
+      { value: 'default', resolvedModel: 'claude-opus-5-5', displayName: 'Default (recommended)', supportedEffortLevels: ALL, supportsFastMode: true },
+      { value: 'opus', resolvedModel: 'claude-opus-5-6', displayName: 'Opus 5.6', supportedEffortLevels: ALL },
+      { value: 'claude-opus-5-5', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5', supportedEffortLevels: ALL, supportsFastMode: true },
+      { value: 'fable', resolvedModel: 'claude-fable-5-2', displayName: 'Fable 5.2', supportedEffortLevels: ALL, supportsFastMode: true },
+      { value: 'sonnet', resolvedModel: 'claude-sonnet-5-6', displayName: 'Sonnet 5.6', supportedEffortLevels: ALL },
+      { value: 'claude-sonnet-5-5', resolvedModel: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5', supportedEffortLevels: ALL },
+      { value: 'haiku', resolvedModel: 'claude-haiku-5-5', displayName: 'Haiku 5.5', supportedEffortLevels: ALL },
+    ];
+    expect(claudeModelsFromCatalog(rows).map(o => o.value)).toEqual(['claude-opus-5-6', 'claude-fable-5-2', 'claude-sonnet-5-6', 'claude-haiku-5-5']);
+    expect(claudeModelsFromCatalog(rows, 'claude-opus-5-5').find(o => o.value === 'claude-opus-5-5')?.label).toBe('Opus 5.5');
+  });
+
   it('falls back to the static list with every effort level when there is no catalog', () => {
     expect(claudeModelsFromCatalog(null)).toBe(CLAUDE_MODELS);
     expect(claudeReasoningEffortOptions({ value: 'x', label: 'x' })).toBe(CLAUDE_AGENT_SDK_REASONING_EFFORTS);

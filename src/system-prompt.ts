@@ -15,6 +15,7 @@ export type SystemPromptOptions = {
   extraContext?: string;
   workspaceFiles?: WorkspaceFiles;
   lastPulseAt?: number;
+  autoReply?: boolean;
 };
 
 export function buildSystemPrompt(opts: SystemPromptOptions): string {
@@ -92,7 +93,7 @@ No independent goals. No credential exfiltration. No safeguard bypassing.`);
 Act freely on internal, reversible operations: reading files, searching, browsing the web, running safe commands.
 
 Pause and confirm before:
-- Sending messages to people (WhatsApp, Telegram, email)
+- Sending messages to people (Telegram, email)
 - Destructive commands (rm, force-push, dropping data)
 - Public posts, comments, anything visible to others
 - File writes in unfamiliar directories
@@ -273,7 +274,6 @@ ${now.toLocaleString('en-US', { timeZone: timezone })} (${timezone})`;
   if (channel) {
     runtimeParts.push(`channel=${channel}`);
     const capabilities: Record<string, string[]> = {
-      whatsapp: ['send', 'edit', 'delete', 'react', 'reply', 'media'],
       telegram: ['send', 'edit', 'delete', 'react', 'reply', 'media'],
       desktop: ['send'],
     };
@@ -294,19 +294,19 @@ ${lines.join('\n')}`);
   }
 
   // messaging
-  const isMessagingChannel = channel && ['whatsapp', 'telegram'].includes(channel);
 
-  if (isMessagingChannel) {
-    sections.push(`## Messaging (${channel})
+  if (channel === 'telegram' && opts.autoReply !== false) {
+    sections.push(`## Messaging (Telegram)
 
-You MUST use the message tool to reply on ${channel}. The gateway does NOT auto-send.
-Keep responses concise: short replies, bullet points, short paragraphs. Write plain text or markdown, formatting is handled automatically.`);
+The owner is on their phone in Telegram. Just reply normally: your final answer is delivered to this chat (its own thread) automatically, and so are your questions (AskUserQuestion shows as buttons).
+Do not use the message tool to answer this chat. Use it only to reach someone else, or to send a file or image.
+Keep it phone-sized: lead with the answer, short paragraphs and bullets, markdown is fine.`);
   } else if (channel === 'desktop') {
     sections.push(`## Messaging (Desktop Chat)
 
 Desktop chat auto-sends your text responses. Just respond normally.
 
-Use the 'message' tool only when you need to send to a messaging channel (WhatsApp, Telegram) from desktop chat.
+Use the 'message' tool only when you need to send to Telegram from desktop chat.
 
 <replying_to_tag>
 The user can highlight a passage in one of your past messages and click "Reply" in the desktop UI. When they do, their next message will start with a \`<replying_to>...</replying_to>\` block containing the exact text they selected from your earlier reply, followed by their actual message. Treat the block as the precise context they're asking about, then respond to the rest of the message in that light. Do not echo the block back unchanged.
@@ -314,7 +314,7 @@ The user can highlight a passage in one of your past messages and click "Reply" 
   } else {
     sections.push(`## Messaging
 
-Use the message tool to send to WhatsApp/Telegram. Keep chat messages concise.`);
+Use the message tool to send to Telegram. Keep chat messages concise.`);
   }
 
   // question retry

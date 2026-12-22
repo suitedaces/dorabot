@@ -15,7 +15,7 @@ export type ReasoningEffortOption = {
   description?: string | null;
 };
 
-export const DEFAULT_CLAUDE_MODEL = 'claude-opus-5-5';
+export const DEFAULT_CLAUDE_MODEL = 'claude-opus-5-6';
 export const DEFAULT_CODEX_MODEL = 'gpt-6.1-sol';
 
 export const CLAUDE_AGENT_SDK_REASONING_EFFORTS: ReasoningEffortOption[] = [
@@ -37,9 +37,9 @@ const CODEX_APP_SERVER_REASONING_EFFORTS = new Set(['none', 'minimal', 'low', 'm
 
 // offline fallbacks only (signed out, gateway down). the pickers use the sdk lists; text copied from them.
 export const CLAUDE_MODELS: ModelOption[] = [
-  { value: 'claude-opus-5-5', label: 'Opus 5.5', description: 'For complex work and everyday tasks', isDefault: true, supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], supportsFastMode: true },
+  { value: 'claude-opus-5-6', label: 'Opus 5.6', description: 'For complex work and everyday tasks', isDefault: true, supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
   { value: 'claude-fable-5-2', label: 'Fable 5.2', description: 'For your toughest challenges', supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], supportsFastMode: true },
-  { value: 'claude-sonnet-5-5', label: 'Sonnet 5.5', description: 'Most efficient for simpler tasks', supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  { value: 'claude-sonnet-5-6', label: 'Sonnet 5.6', description: 'Most efficient for simpler tasks', supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
   { value: 'claude-haiku-5-5', label: 'Haiku 5.5', description: 'Fastest for quick answers', supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
 ];
 
@@ -151,7 +151,7 @@ export function claudeModelsFromCatalog(catalog: ClaudeCatalogModelLike[] | null
     options.push(optionFromClaudeCatalog(row, row.resolvedModel, row.resolvedModel === defaultId));
   }
   if (currentValue && !seen.has(currentValue)) {
-    const exact = catalog.find(row => (row.resolvedModel || row.value) === currentValue);
+    const exact = catalog.find(row => row.value !== 'default' && (row.resolvedModel || row.value) === currentValue);
     options.push(exact ? optionFromClaudeCatalog(exact, currentValue, false) : { value: currentValue, label: currentValue });
   }
   return options;
