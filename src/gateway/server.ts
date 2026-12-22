@@ -1595,7 +1595,7 @@ export async function startGateway(opts: GatewayOptions): Promise<Gateway> {
 
       // one question path for every session: the desktop and telegram both render it, first answer wins
       const authCount = Array.from(clients.values()).filter(c => c.authenticated).length;
-      if (authCount === 0 && !telegramSurface?.status().connected) {
+      if (authCount === 0 && !telegramSurface?.renders(runSessionKey)) {
         return {
           behavior: 'deny' as const,
           message: 'No UI client connected to answer questions. Proceed with your best judgment.',

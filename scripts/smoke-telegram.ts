@@ -37,6 +37,13 @@ async function main() {
   rmSync(stopFile, { force: true });
   console.log(`scratch home ${home}\nstop file ${stopFile}`);
 
+  // the followed session is pulled into telegram up front, as /sessions would do
+  const followedChat = 'tg-smoke-1';
+  const seed = new Database(join(dir, 'dorabot.db'));
+  seed.exec('CREATE TABLE IF NOT EXISTS tg_kv (key TEXT PRIMARY KEY, value TEXT)');
+  seed.prepare('INSERT OR REPLACE INTO tg_kv (key, value) VALUES (?, ?)').run('followed', JSON.stringify([`desktop:dm:${followedChat}`]));
+  seed.close();
+
   const { loadConfig } = await import('../src/config.js');
   const { startGateway } = await import('../src/gateway/server.js');
   const { GATEWAY_TOKEN_PATH, GATEWAY_SOCKET_PATH } = await import('../src/workspace.js');
@@ -91,8 +98,20 @@ async function main() {
       return;
     }
 
-    console.log('2. desktop session mirrors into its own topic');
-    const chatId = 'tg-smoke-1';
+    console.log('2a. a desktop session nobody pulled in stays off telegram');
+    const quietChat = 'tg-smoke-quiet';
+    const quietSk = `desktop:dm:${quietChat}`;
+    await rpc('sessions.subscribe', { sessionKeys: [quietSk], lastSeq: 0, lastSeqBySession: { [quietSk]: 0 }, limit: 500 });
+    await rpc('chat.send', { chatId: quietChat, prompt: 'Run `echo quiet` with Bash and reply with its output.' });
+    await until(() => events.find(e => e.event === 'agent.result' && e.data?.sessionKey === quietSk) ? true : undefined, 'quiet turn result', 240_000);
+    await new Promise(r => setTimeout(r, 4000));
+    const quietTopic = q('SELECT * FROM tg_topics WHERE session_key = ?', quietSk)[0];
+    const quietMapped = q('SELECT message_id FROM tg_msgmap WHERE session_key = ?', quietSk).length;
+    console.log('   topic:', quietTopic ? quietTopic.thread_id : 'none', '| messages:', quietMapped);
+    assert.ok(!quietTopic && quietMapped === 0, 'unfollowed desktop session not mirrored');
+
+    console.log('2b. a pulled-in desktop session mirrors into its own topic');
+    const chatId = followedChat;
     const sk = `desktop:dm:${chatId}`;
     await rpc('sessions.subscribe', { sessionKeys: [sk], lastSeq: 0, lastSeqBySession: { [sk]: 0 }, limit: 500 });
     await rpc('chat.send', { chatId, prompt: 'Run `echo telegram-smoke-$((6*7))` with Bash, then answer in markdown: one heading, a 3-row table of the numbers 1-3 and their squares, and a short ts code block. Nothing else.' });
