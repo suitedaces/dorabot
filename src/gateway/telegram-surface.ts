@@ -118,6 +118,8 @@ export class TelegramSurface {
   private limitCardAt = new Map<string, number>();
   private sweepTimer?: ReturnType<typeof setInterval>;
   private statusListeners: Array<(s: TgStatus) => void> = [];
+  // desktop sessions you pulled into telegram (/sessions, or by replying to one); the rest stay on the mac
+  private followed = new Set<string>(JSON.parse(kv.get('followed') || '[]'));
 
   constructor(private bridge: SurfaceBridge, private cfg: SurfaceConfig) {
     this.ownerChat = cfg.allowFrom?.[0] || null;
@@ -265,6 +267,8 @@ export class TelegramSurface {
   }
 
   private async dispatch(m: TgInbound, sessionKey: string) {
+    // replying to a desktop session from the phone pulls it in
+    this.follow(sessionKey);
     if (!this.topicsOn) kv.set(`chat-current:${m.chatId}`, sessionKey);
     await react(this.api, m.chatId, m.messageId, '👀');
     inbox.setState(m.chatId, m.messageId, 'working');
@@ -370,6 +374,7 @@ export class TelegramSurface {
       if (t.lastActiveAt < cutoff || i >= TOPIC_CAP) {
         await this.api.deleteForumTopic(Number(t.chatId), t.threadId).catch(() => {});
         topics.remove(t.sessionKey);
+        this.unfollow(kv.get(`topic-current:${t.sessionKey}`) || t.sessionKey);
       }
     }
   }
@@ -420,7 +425,7 @@ export class TelegramSurface {
           if (sk) void this.fail(sk, d.error || 'unknown error');
           break;
         case 'agent.ask_user':
-          if (sk) void this.showQuestion(d.requestId, sk, d.questions || []);
+          if (sk && this.renders(sk)) void this.showQuestion(d.requestId, sk, d.questions || []);
           break;
         case 'agent.question_state':
           if (d.requestId && d.status && d.status !== 'pending') void this.closeQuestion(d.requestId, d.status);
@@ -429,7 +434,7 @@ export class TelegramSurface {
           if (d.requestId) void this.closeQuestion(d.requestId, 'dismissed');
           break;
         case 'agent.tool_approval':
-          if (sk) void this.showApproval(d.requestId, sk, d.toolName, d.input || {});
+          if (sk && this.renders(sk)) void this.showApproval(d.requestId, sk, d.toolName, d.input || {});
           break;
         case 'agent.tool_approval_resolved':
           if (d.requestId) void this.closeApproval(d.requestId, !!d.approved);
@@ -444,9 +449,32 @@ export class TelegramSurface {
     }
   }
 
+  private isAutomation(sk: string) {
+    return (this.sessionSource.get(sk) || '').startsWith('calendar/');
+  }
+
+  // what telegram mirrors: its own sessions and desktop sessions you pulled in.
   // automation runs only speak through their own message tool sends
   private mirrors(sk: string): boolean {
-    return !(this.sessionSource.get(sk) || '').startsWith('calendar/');
+    if (this.isAutomation(sk)) return false;
+    return this.isTelegram(sk) || this.followed.has(sk);
+  }
+
+  // questions and approvals reach the phone for mirrored sessions and scheduled runs
+  renders(sk?: string): boolean {
+    if (!sk || !this.svc?.status().connected) return false;
+    return this.mirrors(sk) || this.isAutomation(sk);
+  }
+
+  private follow(sk: string) {
+    if (this.isTelegram(sk) || this.followed.has(sk)) return;
+    this.followed.add(sk);
+    kv.set('followed', JSON.stringify([...this.followed]));
+  }
+
+  private unfollow(sk: string) {
+    if (!this.followed.delete(sk)) return;
+    kv.set('followed', JSON.stringify([...this.followed]));
   }
 
   private isTelegram(sk: string) {
@@ -604,6 +632,8 @@ export class TelegramSurface {
   }
 
   private async limitCard(sk: string, text: string, resetsAt?: number, type?: string) {
+    // desktop sessions you didn't pull in handle their own limits on the mac
+    if (!this.mirrors(sk)) return;
     if (resetsAt) kv.set('limit-until', String(resetsAt));
     // one card per session per wait
     const last = this.limitCardAt.get(sk) || 0;
@@ -899,6 +929,8 @@ export class TelegramSurface {
   }
 
   private async openSession(chatId: string, sk: string) {
+    // pulling a desktop session in: from now on it lives in its thread too
+    this.follow(sk);
     if (!this.topicsOn) {
       kv.set(`chat-current:${chatId}`, sk);
       await sendFormatted(this.api, chatId, fmt(italic(`Now in: ${this.bridge.meta(sk)?.title || 'session'}`), '\n', this.bridge.recap(sk)), { silent: true });
